@@ -84,7 +84,21 @@ void PhysicsWorld::add_force(std::unique_ptr<Force> f) {
 void PhysicsWorld::remove_force(Force* f) {
     auto it = std::find_if(forces.begin(), forces.end(),
         [f](const std::unique_ptr<Force>& p) { return p.get() == f; });
-    if (it != forces.end()) forces.erase(it);
+    if (it == forces.end()) return;
+
+    // Undo add_force's joint_connected link (one entry per joint) so the pair can collide again
+    if (!f->is_contact()) {
+        uint32_t a = f->bodyA, b = f->bodyB;
+        auto unlink = [this](uint32_t from, uint32_t to) {
+            if (from >= bodies.size()) return;
+            auto& jc = bodies[from].joint_connected;
+            auto  jt = std::find(jc.begin(), jc.end(), to);
+            if (jt != jc.end()) jc.erase(jt);
+        };
+        unlink(a, b);
+        unlink(b, a);
+    }
+    forces.erase(it);
 }
 
 uint32_t PhysicsWorld::add_static_rect(glm::vec2 center, float w, float h) {
