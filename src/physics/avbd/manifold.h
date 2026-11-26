@@ -1,6 +1,7 @@
 #pragma once
 
 #include "force.h"
+#include <vector>
 
 static constexpr int   MANIFOLD_MAX_CONTACTS   = 4;
 static constexpr float COLLISION_MARGIN        = 0.5f;
@@ -21,7 +22,9 @@ struct Manifold : Force {
     float   friction{ 0.f };
     float   retained_penalty{ AVBD_PENALTY_MIN }; 
 
-    Manifold(PhysicsWorld* world, uint32_t bodyA, uint32_t bodyB);
+    const std::vector<AvbdBody>* solver_bodies;
+
+    Manifold(PhysicsWorld* world, const std::vector<AvbdBody>* solver_bodies, uint32_t bodyA, uint32_t bodyB);
 
     int  rows()       const override { return numContacts * 2; }
     bool is_contact() const override { return true; }

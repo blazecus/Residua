@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <fmt/core.h>
 #include <iostream>
+#include <tracy/Tracy.hpp>
 
 static const std::unordered_map<std::string, Limb> LIMB_FROM_ID = {
     { "torso",       Limb::Torso      },
@@ -52,9 +53,9 @@ static constexpr float ANKLE_RAISE      =  1.f;
 // ── Arm skeleton ──────────────────────────────────────────────────────────────
 static constexpr float SHOULDER_X       =  3.f;
 static constexpr float SHOULDER_Y       = -6.f;
-static constexpr float UPPER_ARM_LEN    =  7.f;
-static constexpr float UPPER_ARM_MID    =  3.5f;
-static constexpr float FOREARM_LEN      =  7.f;
+static constexpr float UPPER_ARM_LEN    =  9.f;
+static constexpr float UPPER_ARM_MID    =  4.5f;
+static constexpr float FOREARM_LEN      =  5.f;
 
 // ── Step detection ────────────────────────────────────────────────────────────
 static constexpr float STEP_RAY_DIST      =  80.f;
@@ -117,17 +118,21 @@ void PlayerCharacter::add_joint(Joint jnt, Limb parent, Limb child,
                                  glm::vec2 rA_local, glm::vec2 rB_local,
                                  float /*bend_stiffness*/, float /*max_torque*/)
 {
-    auto j = std::make_unique<DistanceJoint>(
-        &pe->world,
-        limbs[(size_t)parent], limbs[(size_t)child],
-        rA_local, rB_local,
-        std::numeric_limits<float>::infinity(),
-        1.f, 1.f, 1.f);
-    joint_ptrs[(size_t)jnt] = j.get();
-    bool left_arm = (jnt == Joint::ShoulderL || jnt == Joint::ElbowL || jnt == Joint::WristL);
+    JointDef def;
+    def.type          = JointType::Revolute;
+    def.body_a        = limbs[(size_t)parent];
+    def.body_b        = limbs[(size_t)child];
+    def.anchor_a      = rA_local;
+    def.anchor_b      = rB_local;
+    def.hertz         = joint_bend_hz;
+    def.damping_ratio = joint_bend_damping_ratio;
+    bool left_arm  = (jnt == Joint::ShoulderL || jnt == Joint::ElbowL || jnt == Joint::WristL);
+    bool right_arm = (jnt == Joint::ShoulderR || jnt == Joint::ElbowR || jnt == Joint::WristR);
     if (left_arm)
-        j->angular_reaction = false;
-    pe->world.add_force(std::move(j));
+        def.angular_reaction = false;
+    // servo arms - set as very light
+    def.servo = left_arm || right_arm;
+    joint_ids[(size_t)jnt] = pe->add_joint(def);
 }
 
 void PlayerCharacter::set_rest_angle(Joint jnt, float parent_angle, float child_angle)
@@ -139,7 +144,7 @@ void PlayerCharacter::spawn(PhysicsEngine& physics, ResiduaEngine& re, glm::vec2
 {
     pe = &physics;
     limbs.fill(INVALID);
-    joint_ptrs.fill(nullptr);
+    joint_ids.fill({});
     facing_dir     = 1.f;   
     arm_elbow_side = 1.f;
 
@@ -205,10 +210,10 @@ void PlayerCharacter::spawn(PhysicsEngine& physics, ResiduaEngine& re, glm::vec2
 
     // upright anchored torso
     {
-        auto anchor = std::make_unique<AngleAnchor>(&pe->world, limbs[(size_t)Limb::Torso]);
-        anchor->rest_angle = 0.f;
-        torso_anchor = anchor.get();
-        pe->world.add_force(std::move(anchor));
+        JointDef def;
+        def.type   = JointType::AngleSpring;
+        def.body_a = limbs[(size_t)Limb::Torso];
+        torso_anchor = pe->add_joint(def);
     }
     left_step_target  = pos + offsets.at("foot_l");
     right_step_target = pos + offsets.at("foot_r");
@@ -237,12 +242,12 @@ void PlayerCharacter::despawn()
     release_anchor(true);
     release_anchor(false);
 
-    for (auto* j : joint_ptrs)
-        if (j) pe->world.remove_force(j);
-    joint_ptrs.fill(nullptr);
+    for (JointId j : joint_ids)
+        pe->remove_joint(j);
+    joint_ids.fill({});
 
-    if (torso_anchor) pe->world.remove_force(torso_anchor);
-    torso_anchor = nullptr;
+    pe->remove_joint(torso_anchor);
+    torso_anchor = {};
 
     for (uint32_t id : limbs)
         if (id != INVALID) pe->remove_body(id);
@@ -275,20 +280,20 @@ void PlayerCharacter::sync_foot_pin(bool left)
 
     bool&           anchored = left ? foot_anchored_l : foot_anchored_r;
     bool&           pinned   = left ? foot_pinned_l   : foot_pinned_r;
-    DistanceJoint*& pin      = foot_pin_joint(left);
+    JointId&        pin      = foot_pin_joint(left);
     RigidBody&      rb       = pe->world.bodies[foot];
 
     // The ground body was removed out from under the joint
     if (pin && !foot_pin_alive(left)) {
-        pin    = nullptr;
+        pin    = {};
         pinned = false;
     }
 
     auto unpin = [&] {
         pinned = false;
         if (pin) {
-            pe->world.remove_force(pin);
-            pin = nullptr;
+            pe->remove_joint(pin);
+            pin = {};
             return;
         }
         rb.mass        = left ? foot_dyn_mass_l    : foot_dyn_mass_r;
@@ -299,9 +304,9 @@ void PlayerCharacter::sync_foot_pin(bool left)
 
     // Break under a strong enough impact
     if (pinned) {
-        DistanceJoint* ankle = joint_ptrs[(size_t)(left ? Joint::AnkleL : Joint::AnkleR)];
-        if (ankle) {
-            float force = glm::length(glm::vec2(ankle->lambda[0], ankle->lambda[1]));
+        JointId ankle = joint_ids[(size_t)(left ? Joint::AnkleL : Joint::AnkleR)];
+        if (pe->joint_valid(ankle)) {
+            float force = glm::length(pe->get_joint_force(ankle));
             if (force > foot_pin_break_force) {
                 unpin();
                 anchored = false;
@@ -344,13 +349,8 @@ void PlayerCharacter::sync_foot_pin(bool left)
 // The pin joint is deleted by the world if its ground body is removed, so check it still exists
 bool PlayerCharacter::foot_pin_alive(bool left) const
 {
-    const DistanceJoint* pin = left ? foot_pin_joint_l : foot_pin_joint_r;
-    if (!pin) return false;
-    for (const auto& f : pe->world.forces)
-        if (f.get() == pin)
-            return pin->bodyB == foot_id(left) && pin->bodyA < pe->world.bodies.size()
-                && pe->world.active[pin->bodyA];
-    return false;
+    JointId pin = left ? foot_pin_joint_l : foot_pin_joint_r;
+    return pe->joint_valid(pin) && pe->joint_def(pin).body_b == foot_id(left);
 }
 
 bool PlayerCharacter::pin_to_dynamic(bool left, const RaycastHit& hit)
@@ -376,22 +376,13 @@ bool PlayerCharacter::pin_to_dynamic(bool left, const RaycastHit& hit)
 
     if (!snap_foot_to_ground(left)) return false;
 
-    // The joint replaces the foot/ground contact; joint_connected stops it re-forming while pinned
-    // TODO: replace joint
-    auto& forces = pe->world.forces;
-    forces.erase(std::remove_if(forces.begin(), forces.end(),
-        [&](const std::unique_ptr<Force>& f) {
-            return f->is_contact() &&
-                   ((f->bodyA == gid && f->bodyB == foot) || (f->bodyA == foot && f->bodyB == gid));
-        }), forces.end());
-
-    auto joint = std::make_unique<DistanceJoint>(&pe->world, gid, foot, glm::vec2(0.f), glm::vec2(0.f),
-                                                 std::numeric_limits<float>::infinity(), 1.f);
-    joint->stiffness[2] = std::numeric_limits<float>::infinity();
-    joint->penalty[2]   = AVBD_PENALTY_MAX * 0.01f;
-    foot_pin_joint(left)  = joint.get();
+    // The weld replaces the foot/ground contact (jointed bodies never collide)
+    JointDef def;
+    def.type   = JointType::Weld;
+    def.body_a = gid;
+    def.body_b = foot;
+    foot_pin_joint(left)  = pe->add_joint(def);
     foot_pin_normal(left) = glm::rotate(n, -ground.position.z);
-    pe->world.add_force(std::move(joint));
     rebase_dynamic_pin(left);
 
     (left ? foot_pinned_l : foot_pinned_r) = true;
@@ -401,26 +392,26 @@ bool PlayerCharacter::pin_to_dynamic(bool left, const RaycastHit& hit)
 // Re-anchor the pin joint at the foot's current pose (after landing or turning around)
 void PlayerCharacter::rebase_dynamic_pin(bool left)
 {
-    DistanceJoint* pin = foot_pin_joint(left);
-    if (!pin) return;
-    const RigidBody& ground = pe->world.bodies[pin->bodyA];
-    const RigidBody& frb    = pe->world.bodies[pin->bodyB];
-    pin->rA_local   = glm::rotate(glm::vec2(frb.position) - glm::vec2(ground.position), -ground.position.z);
-    pin->rB_local   = glm::vec2(0.f);
-    pin->rest_angle = ground.position.z - frb.position.z;
-    for (float& l : pin->lambda) l = 0.f;
+    JointId pin = foot_pin_joint(left);
+    if (!pe->joint_valid(pin)) return;
+    const JointDef&  def    = pe->joint_def(pin);
+    const RigidBody& ground = pe->world.bodies[def.body_a];
+    const RigidBody& frb    = pe->world.bodies[def.body_b];
+    pe->set_joint_anchors(pin, glm::rotate(glm::vec2(frb.position) - glm::vec2(ground.position), -ground.position.z),
+                          glm::vec2(0.f));
+    pe->set_joint_target_angle(pin, ground.position.z - frb.position.z);
 }
 
 bool PlayerCharacter::dynamic_pin_should_release(bool left)
 {
-    const DistanceJoint* pin    = foot_pin_joint(left);
-    const RigidBody&     ground = pe->world.bodies[pin->bodyA];
+    JointId          pin    = foot_pin_joint(left);
+    const RigidBody& ground = pe->world.bodies[pe->joint_def(pin).body_a];
 
     glm::vec2 n = glm::rotate(foot_pin_normal(left), ground.position.z);
     if (std::acos(std::clamp(-n.y, -1.f, 1.f)) > pin_max_slope) return true;
 
     float     weight = player_mass() * std::abs(pe->world.gravity);
-    glm::vec2 f      = glm::vec2(pin->lambda[0], pin->lambda[1]);   // force on the foot
+    glm::vec2 f      = pe->get_joint_force(pin);   // force on the foot
     float     fn     = glm::dot(f, n);
     float     ft     = std::abs(glm::dot(f, glm::vec2(-n.y, n.x)));
 
@@ -454,10 +445,11 @@ glm::vec2 PlayerCharacter::support_velocity() const
 {
     glm::vec2 v {};
     int       count = 0;
-    for (const DistanceJoint* pin : { foot_pin_joint_l, foot_pin_joint_r }) {
-        if (!pin) continue;
-        const RigidBody& g = pe->world.bodies[pin->bodyA];
-        glm::vec2 r = glm::rotate(pin->rA_local, g.position.z);
+    for (JointId pin : { foot_pin_joint_l, foot_pin_joint_r }) {
+        if (!pe->joint_valid(pin)) continue;
+        const JointDef&  def = pe->joint_def(pin);
+        const RigidBody& g   = pe->world.bodies[def.body_a];
+        glm::vec2 r = glm::rotate(def.anchor_a, g.position.z);
         v += glm::vec2(g.velocity) + g.velocity.z * glm::vec2(-r.y, r.x);
         count++;
     }
@@ -470,11 +462,12 @@ void PlayerCharacter::push_supports(glm::vec2 impulse)
     int count = (foot_pin_joint_l ? 1 : 0) + (foot_pin_joint_r ? 1 : 0);
     if (count == 0) return;
     glm::vec2 j = -impulse / (float)count;
-    for (const DistanceJoint* pin : { foot_pin_joint_l, foot_pin_joint_r }) {
-        if (!pin) continue;
-        RigidBody& g = pe->world.bodies[pin->bodyA];
+    for (JointId pin : { foot_pin_joint_l, foot_pin_joint_r }) {
+        if (!pe->joint_valid(pin)) continue;
+        const JointDef& def = pe->joint_def(pin);
+        RigidBody&      g   = pe->world.bodies[def.body_a];
         if (g.inv_mass <= 0.f) continue;
-        glm::vec2 r = glm::rotate(pin->rA_local, g.position.z);
+        glm::vec2 r = glm::rotate(def.anchor_a, g.position.z);
         g.velocity.x += j.x * g.inv_mass;
         g.velocity.y += j.y * g.inv_mass;
         g.velocity.z += (r.x * j.y - r.y * j.x) * g.inv_inertia;
@@ -528,47 +521,37 @@ void PlayerCharacter::set_facing(float dir)
     auto  mirror_x = [cx](glm::vec2& p) { p.x = 2.f * cx - p.x; };
     auto  mirror_v = [cx](glm::vec3& p) { p.x = 2.f * cx - p.x; p.z = -p.z; };
 
-    float mass = 0.f, vel_x = 0.f, prev_vel_x = 0.f;
+    float mass = 0.f, vel_x = 0.f;
     for (uint32_t id : limbs) {
         if (id == INVALID) continue;
         const RigidBody& rb = pe->world.bodies[id];
-        mass       += rb.mass;
-        vel_x      += rb.mass * rb.velocity.x;
-        prev_vel_x += rb.mass * rb.prev_velocity.x;
+        mass  += rb.mass;
+        vel_x += rb.mass * rb.velocity.x;
     }
-    if (mass > 0.f) { vel_x /= mass; prev_vel_x /= mass; }
+    if (mass > 0.f) vel_x /= mass;
 
     for (uint32_t id : limbs) {
         if (id == INVALID) continue;
         RigidBody& rb = pe->world.bodies[id];
         mirror_v(rb.position);
-        mirror_v(rb.initial);
-        mirror_v(rb.inertial);
-        if (rb.inv_mass > 0.f) {
-            rb.velocity.x      = 2.f * vel_x      - rb.velocity.x;
-            rb.prev_velocity.x = 2.f * prev_vel_x - rb.prev_velocity.x;
-        }
-        rb.velocity.z      = -rb.velocity.z;
-        rb.prev_velocity.z = -rb.prev_velocity.z;
+        if (rb.inv_mass > 0.f)
+            rb.velocity.x = 2.f * vel_x - rb.velocity.x;
+        rb.velocity.z = -rb.velocity.z;
         pe->mirror_body_x(id);   // sprite, COM, collision polygon and SDF
         // Swap near/far render layers: the side facing the camera changes
         if      (rb.draw_layer == 1) rb.draw_layer = 3;
         else if (rb.draw_layer == 3) rb.draw_layer = 1;
     }
 
-    for (DistanceJoint* j : joint_ptrs) {
-        if (!j) continue;
-        j->rA_local.x = -j->rA_local.x;
-        j->rB_local.x = -j->rB_local.x;
-        j->rest_angle = -j->rest_angle;
-        j->lambda[0]  = -j->lambda[0];
-        j->lambda[2]  = -j->lambda[2];
+    for (JointId j : joint_ids) {
+        if (!pe->joint_valid(j)) continue;
+        const JointDef& def = pe->joint_def(j);
+        pe->set_joint_anchors(j, { -def.anchor_a.x, def.anchor_a.y }, { -def.anchor_b.x, def.anchor_b.y });
+        pe->set_joint_target_angle(j, -def.target_angle);
     }
     torso_goal = -torso_goal;
-    if (torso_anchor) {
-        torso_anchor->rest_angle = -torso_anchor->rest_angle;
-        torso_anchor->lambda[0]  = -torso_anchor->lambda[0];
-    }
+    if (pe->joint_valid(torso_anchor))
+        pe->set_joint_target_angle(torso_anchor, -pe->joint_def(torso_anchor).target_angle);
 
     for (float& a : joint_goal_angle) a = -a;
     for (LegPose* p : { &leg_angle_l, &leg_angle_r, &leg_target_l, &leg_target_r,
@@ -717,6 +700,42 @@ void PlayerCharacter::apply_inputs(float md, bool walk, bool jmp, glm::vec2 aim)
 
 void PlayerCharacter::animate_left_arm()
 {
+    bool hold = support_arm_hold || (support_arm_hold_walk_stand && (anim_state == AnimationState::Walking ||
+                                                                     anim_state == AnimationState::Standing));
+    if (hold) hold_support_arm();
+    else      swing_left_arm();
+}
+
+void PlayerCharacter::swing_left_arm()
+{
+    if (!is_valid()) return;
+    float torso_angle = pe->get_rotation(limbs[(size_t)Limb::Torso]);
+
+    bool  running  = anim_state == AnimationState::Running;
+    bool  standing = anim_state == AnimationState::Standing;
+    bool  gait     = running || standing || anim_state == AnimationState::Walking
+                  || anim_state == AnimationState::Climbing;
+    float swing    = !gait ? 0.f : running ? arm_swing_run : arm_swing_walk;
+    float bend     = running ? arm_swing_elbow_run : standing ? arm_swing_elbow_stand : arm_swing_elbow_walk;
+
+    float rel = swing * wrap_angle(leg_angle_r.thigh - torso_angle);
+    if (rel * facing_dir > 0.f) rel *= arm_swing_back_scale;
+    float ua = torso_angle + rel;
+    float fa = ua - facing_dir * bend;
+
+    float max_delta = arm_angle_speed * pe->world.last_dt;
+    auto step = [&](float& tracked, Joint jnt, float target) {
+        step_angle(tracked, target, max_delta);
+        joint_goal_angle[(size_t)jnt] = tracked;
+    };
+
+    step(arm_shoulder_rest, Joint::ShoulderL, torso_angle - ua);
+    step(arm_elbow_rest,    Joint::ElbowL,    ua - fa);
+    step(arm_wrist_rest,    Joint::WristL,    0.f);
+}
+
+void PlayerCharacter::hold_support_arm()
+{
     if (!is_valid()) return;
     glm::vec2 torso_pos   = pe->get_position(limbs[(size_t)Limb::Torso]);
     float     torso_angle = pe->get_rotation(limbs[(size_t)Limb::Torso]);
@@ -780,19 +799,21 @@ void PlayerCharacter::apply_joint_goals()
 {
     if (!is_valid()) return;
     for (size_t i = 0; i < (size_t)Joint::Count; ++i) {
-        if (!joint_ptrs[i]) continue;
+        if (!pe->joint_valid(joint_ids[i])) continue;
         // Limits are authored facing right; mirror them when facing left
         float lo = facing_dir > 0.f ? joint_angle_min[i] : -joint_angle_max[i];
         float hi = facing_dir > 0.f ? joint_angle_max[i] : -joint_angle_min[i];
         float goal = wrap_angle(joint_goal_angle[i]);
         if (joint_limited[i]) goal = std::clamp(goal, lo, hi);
-        joint_ptrs[i]->rest_angle = goal;
-        joint_ptrs[i]->configureBendMotor(joint_bend_hz, joint_bend_damping_ratio, joint_bend_max_accel);
+        pe->set_joint_target_angle(joint_ids[i], goal);
+        pe->set_joint_spring(joint_ids[i], joint_bend_hz, joint_bend_damping_ratio,
+                             joint_bend_max_accel * pe->joint_angular_mass(joint_ids[i]));
     }
 
-    if (torso_anchor) {
-        torso_anchor->rest_angle = torso_goal;
-        torso_anchor->configureBendMotor(joint_bend_hz, joint_bend_damping_ratio, joint_bend_max_accel);
+    if (pe->joint_valid(torso_anchor)) {
+        pe->set_joint_target_angle(torso_anchor, torso_goal);
+        pe->set_joint_spring(torso_anchor, joint_bend_hz, joint_bend_damping_ratio,
+                             joint_bend_max_accel * pe->joint_angular_mass(torso_anchor));
     }
 }
 
@@ -840,10 +861,10 @@ glm::vec2 PlayerCharacter::hip_position(bool left) const
 
 glm::vec2 PlayerCharacter::ankle_position(bool left) const
 {
-    const RigidBody&     foot  = pe->world.bodies[foot_id(left)];
-    const DistanceJoint* ankle = joint_ptrs[(size_t)(left ? Joint::AnkleL : Joint::AnkleR)];
+    const RigidBody& foot  = pe->world.bodies[foot_id(left)];
+    JointId          ankle = joint_ids[(size_t)(left ? Joint::AnkleL : Joint::AnkleR)];
     glm::vec2 pos = glm::vec2(foot.position);
-    return ankle ? pos + glm::rotate(ankle->rB_local, foot.position.z) : pos;
+    return pe->joint_valid(ankle) ? pos + glm::rotate(pe->joint_def(ankle).anchor_b, foot.position.z) : pos;
 }
 
 // used to check below player while falling
@@ -1393,14 +1414,15 @@ void PlayerCharacter::update_walking(float dt)
                      (stepping_down || foothold_too_low || -step_rise(pre_swing_left) > step_down_min_drop);
 
     float swing_y    = pe->get_position(foot_id(pre_swing_left)).y;
-    bool  swing_down = grounded(pre_swing_left) &&
+    bool  swing_down = (swing_lifted || t_pre >= 1.f) && grounded(pre_swing_left) &&
         (!step_down || swing_y >= step_target(pre_swing_left).y - foot_land_dist ||
                        swing_y >= pe->get_position(foot_id(stance_left)).y + 1.f);
     bool switched = t_pre >= 1.f/3.f &&
                     (swing_down ||
                      (!no_foothold && t_pre >= 2.f/3.f && foot_near_step_target(pre_swing_left)));
 
-    if (t_pre >= 2.f/3.f && !switched && !step_down) release_anchor(stance_left);
+    bool swing_landed = grounded(pre_swing_left) || no_foothold;
+    if (t_pre >= 2.f/3.f && !switched && !step_down && swing_landed) release_anchor(stance_left);
 
     if (switched) {
         if (swing_lifted) last_step_left = pre_swing_left;
@@ -1415,7 +1437,7 @@ void PlayerCharacter::update_walking(float dt)
         step_commit_dir = input_move_dir > 0.f ? 1.f : -1.f;
     bool swing_left = !stance_left;
 
-    release_anchor(swing_left);
+    if (grounded(stance_left) || no_foothold) release_anchor(swing_left);
 
     // Search ahead of the torso in the direction of travel and traverse backwards to find a point
     float offset   = backward ? backward_search_offset_x : swing_search_offset_x;
@@ -1687,7 +1709,7 @@ void PlayerCharacter::update_running(float dt)
         if (pushed_off)
             for (uint32_t id : limbs)
                 if (id != INVALID && pe->world.bodies[id].inv_mass > 0.f) {
-                    // this could be used to get a bouncy run - for now set to 0
+                    // Lift the body off the ground at push-off, for a bit of bounce in the run
                     float& vy = pe->world.bodies[id].velocity.y;
                     vy = std::min(vy, -run_lift_speed);
                 }
@@ -1960,6 +1982,7 @@ void PlayerCharacter::launch_run_stride_jump()
 
 void PlayerCharacter::update(float dt, bool apply_controls)
 {
+    ZoneScoped;
     if (!is_valid()) return;
     unpinned_time = (any_foot_pinned() || !(grounded_l || grounded_r)) ? 0.f : unpinned_time + dt;
     bool can_turn = anim_state == AnimationState::Running
@@ -1997,7 +2020,12 @@ void PlayerCharacter::update(float dt, bool apply_controls)
         pe->world.bodies[foot_id(left)].friction = slick ? 0.f : (left ? foot_friction_l : foot_friction_r);
     }
 
-    ease_angle(torso_goal, 0.f, torso_upright_ease_rate, torso_upright_speed, dt);
+    float lean = 0.f;
+    if (anim_state == AnimationState::Running) {
+        float speed = std::clamp(velocity().x * facing_dir / std::max(run_speed_target, 1.f), 0.f, 1.f);
+        lean = facing_dir * run_torso_lean_angle * speed;
+    }
+    ease_angle(torso_goal, lean, torso_upright_ease_rate, torso_upright_speed, dt);
 
     leg_target_l = leg_angle_l;
     leg_target_r = leg_angle_r;
@@ -2069,7 +2097,7 @@ void PlayerCharacter::draw_debug_ui() const
             bool     pinned   = left ? foot_pinned_l   : foot_pinned_r;
             bool     ground   = left ? grounded_l      : grounded_r;
             auto     gap      = sole_clearance(left, 8.f);
-            const DistanceJoint* pin = left ? foot_pin_joint_l : foot_pin_joint_r;
+            JointId  pin      = left ? foot_pin_joint_l : foot_pin_joint_r;
 
             ImGui::TableNextRow();
             ImGui::TableNextColumn(); ImGui::Text("%s%s", left ? "L" : "R", left == stance_left ? " (stance)" : "");

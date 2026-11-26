@@ -12,6 +12,8 @@
 #define VMA_IMPLEMENTATION
 #include "vk_mem_alloc.h"
 #include <array>
+#include <tracy/Tracy.hpp>
+#include <tracy/TracyC.h>
 
 constexpr bool bUseValidationLayers = true;
 
@@ -95,14 +97,20 @@ void ResiduaEngine::draw_imgui(VkCommandBuffer cmd, VkImageView targetImageView)
 
 void ResiduaEngine::draw()
 {
+	ZoneScoped;
 	//wait until the gpu has finished rendering the last frame. Timeout of 1 second
-	VK_CHECK(vkWaitForFences(_device, 1, &get_current_frame()._renderFence, true, 1000000000));
+	{
+		ZoneScopedN("Wait render fence");
+		VK_CHECK(vkWaitForFences(_device, 1, &get_current_frame()._renderFence, true, 1000000000));
+	}
 
 	get_current_frame()._deletionQueue.flush();
 	//request image from the swapchain
 	uint32_t swapchainImageIndex;
 
+	TracyCZoneN(acquire_zone, "Acquire swapchain image", true);
 	VkResult e = vkAcquireNextImageKHR(_device, _swapchain, 1000000000, get_current_frame()._swapchainSemaphore, nullptr, &swapchainImageIndex);
+	TracyCZoneEnd(acquire_zone);
 	if (e == VK_ERROR_OUT_OF_DATE_KHR) {
         resize_requested = true;
 		return ;
@@ -167,7 +175,10 @@ void ResiduaEngine::draw()
 
 	//submit command buffer to the queue and execute it.
 	// _renderFence will now block until the graphic commands finish execution
-	VK_CHECK(vkQueueSubmit2(_graphicsQueue, 1, &submit, get_current_frame()._renderFence));
+	{
+		ZoneScopedN("Queue submit");
+		VK_CHECK(vkQueueSubmit2(_graphicsQueue, 1, &submit, get_current_frame()._renderFence));
+	}
 
 	//prepare present
 	// this will put the image we just rendered to into the visible window.
@@ -183,7 +194,9 @@ void ResiduaEngine::draw()
 
 	presentInfo.pImageIndices = &swapchainImageIndex;
 
+	TracyCZoneN(present_zone, "Present", true);
 	VkResult presentResult = vkQueuePresentKHR(_graphicsQueue, &presentInfo);
+	TracyCZoneEnd(present_zone);
 	if (e == VK_ERROR_OUT_OF_DATE_KHR) {
         resize_requested = true;
         return;
@@ -205,6 +218,7 @@ void ResiduaEngine::process_renderer_input(SDL_Event& e) {
 }
 
 void ResiduaEngine::draw_frame() {
+    ZoneScoped;
     auto start = std::chrono::system_clock::now();
 
 	if (resize_requested) {
@@ -217,9 +231,11 @@ void ResiduaEngine::draw_frame() {
 
 	ImGui::NewFrame();
 
-	if (ui_callback) ui_callback();
-
-	ImGui::Render();
+	{
+		ZoneScopedN("ImGui");
+		if (ui_callback) ui_callback();
+		ImGui::Render();
+	}
 
 	draw();
 

@@ -16,10 +16,7 @@ struct RigidBody {
     glm::vec2 thickest_px{0.f};
 
     glm::vec3 position{0.f};
-    glm::vec3 initial{0.f};    
-    glm::vec3 inertial{0.f};   
     glm::vec3 velocity{0.f};
-    glm::vec3 prev_velocity{0.f};
 
     glm::vec2 com_local{0.f};  
 
@@ -42,7 +39,7 @@ struct RigidBody {
     bool     flip_h    {false};
     uint32_t draw_layer{0};
 
-    // Bodies connected by non-contact forces (joints). Maintained incrementally
+    // Bodies connected by joints (they don't collide). Maintained by PhysicsWorld
     std::vector<uint32_t> joint_connected;
 
     void generate_shape();

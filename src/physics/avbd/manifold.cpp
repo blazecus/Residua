@@ -1,12 +1,13 @@
 #include "manifold.h"
-#include "physics_world.h"
-#include "collision.h"
+#include "../physics_world.h"
+#include "../collision.h"
 #include <glm/gtx/rotate_vector.hpp>
 #include <cmath>
 #include <limits>
 
-Manifold::Manifold(PhysicsWorld* world, uint32_t bodyA, uint32_t bodyB)
-    : Force(world, bodyA, bodyB)
+Manifold::Manifold(PhysicsWorld* world, const std::vector<AvbdBody>* solver_bodies,
+                   uint32_t bodyA, uint32_t bodyB)
+    : Force(world, bodyA, bodyB), solver_bodies(solver_bodies)
 {
     for (int i = 0; i < MANIFOLD_MAX_CONTACTS; i++) {
         fmax[i * 2 + 0] = 0.f;
@@ -38,8 +39,8 @@ bool Manifold::initialize() {
     // Use GPU-precomputed contacts if available, else fall back to CPU.
     std::vector<ManifoldPoint> pts;
     uint64_t key = ((uint64_t)bodyA << 32) | (uint64_t)bodyB;
-    auto it = world->precomputed_contacts.find(key);
-    if (it != world->precomputed_contacts.end()) {
+    auto it = world->contacts.find(key);
+    if (it != world->contacts.end()) {
         pts = it->second;
     }
     else {
@@ -130,8 +131,8 @@ void Manifold::computeConstraint(float alpha) {
     const RigidBody& bb = world->bodies[bodyB];
 
     for (int i = 0; i < numContacts; i++) {
-        glm::vec3 dpA = ba.position - ba.initial;
-        glm::vec3 dpB = bb.position - bb.initial;
+        glm::vec3 dpA = ba.position - (*solver_bodies)[bodyA].initial;
+        glm::vec3 dpB = bb.position - (*solver_bodies)[bodyB].initial;
 
         C[i * 2 + 0] = contacts[i].C0.x * (1.f - alpha)
                       + glm::dot(contacts[i].JAn, dpA)

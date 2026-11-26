@@ -2,6 +2,7 @@
 #include "../physics/shape_gen.h"
 #include <algorithm>
 #include <glm/gtx/rotate_vector.hpp>
+#include <tracy/Tracy.hpp>
 
 AABB RigidBody::generate_AABB() {
     glm::vec2 mn( 1e20f,  1e20f);
@@ -22,6 +23,7 @@ void RigidBody::generate_shape() {
 }
 
 void RigidBody::generate_sdf() {
+    ZoneScoped;
     sdf   = ::generate_sdf(sprite, shape, com_local, SDF_SCALE, &thickest_px);
     sdf_w = sprite.width  * SDF_SCALE;
     sdf_h = sprite.height * SDF_SCALE;

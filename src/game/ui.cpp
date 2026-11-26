@@ -3,6 +3,7 @@
 #include "debug_draw.h"
 #include "imgui.h"
 #include <src/physics/physics_engine.h>
+#include <src/physics/box2d/box2d_backend.h>
 #include <src/renderer/residua_engine.h>
 
 void UIManager::init(SceneManager* sc, PhysicsEngine* phys, ResiduaEngine* eng) {
@@ -24,30 +25,19 @@ void UIManager::draw() {
     }
 
     ImGui::SeparatorText("World");
-    ImGui::SliderFloat("Gravity",    &w.gravity,    0.f,   500.f);
-    ImGui::SliderInt  ("Iterations", &w.iterations, 1,     30);
-    ImGui::Checkbox   ("Post-stabilize", &w.postStabilize);
-
-    ImGui::SeparatorText("Solver");
-    ImGui::SliderFloat("Alpha", &w.alpha, 0.f, 1.f);
-    ImGui::SliderFloat("Beta",  &w.beta,  0.f, 2000000.f);
-    ImGui::SliderFloat("Gamma", &w.gamma, 0.f, 1.f);
+    ImGui::SliderFloat("Gravity", &w.gravity, 0.f, 500.f);
+    ImGui::SliderInt("Substeps", &physics->box2d->substeps, 1, 32);
 
     ImGui::SeparatorText("Stats");
     const PhysicsStats& s = w.stats;
     ImGui::Text("Frametime: %.2f ms", engine->stats.frametime);
     ImGui::Text("Bodies:    %u", s.num_bodies);
-    ImGui::Text("Forces:    %u", s.num_forces);
+    ImGui::Text("Joints:    %u", s.num_forces);
+    ImGui::Text("Contacts:  %u", s.num_contacts);
     ImGui::Text("LBVH:      %.2f ms", s.lbvh_ms);
-    ImGui::Text("Broad:     %.2f ms", s.broadphase_ms);
-    ImGui::Text("Warmstart: %.2f ms", s.warmstart_ms);
-    ImGui::Text("Solver:    %.2f ms", s.solver_ms);
-    ImGui::Text("Total:     %.2f ms", s.total_ms);
+    ImGui::Text("Step:      %.2f ms", s.solver_ms);
 
     ImGui::SeparatorText("GPU");
-    ImGui::Text("Pairs:     %u / %u", s.gpu_pairs,      MAX_GPU_PAIRS);
-    ImGui::Text("Verts:     %u / %u", s.gpu_verts,      MAX_GPU_VERTS);
-    ImGui::Text("Contacts:  %u / %u", s.gpu_contacts,   MAX_GPU_CONTACTS);
     ImGui::Text("SDF:       %u / %u KB",
         s.gpu_sdf_floats * 4 / 1024,
         physics->cap_sdf_floats * 4 / 1024);
@@ -63,7 +53,13 @@ void UIManager::draw() {
         if (ImGui::CollapsingHeader("Body / joints")) {
             ImGui::SliderFloat("Step period",      &player.step_period,         0.1f,  3.f);
             ImGui::SliderFloat("Leg angle speed",  &player.max_leg_angle_speed,  1.f,  50.f);
-            ImGui::SliderFloat("Support arm offset angle", &player.support_arm_offset_angle, -3.14f, 3.14f);
+            ImGui::Checkbox   ("Free arm holds pointing arm", &player.support_arm_hold);            ImGui::SliderFloat("Support arm offset angle", &player.support_arm_offset_angle, -3.14f, 3.14f);
+            ImGui::SliderFloat("Arm swing (walk)",         &player.arm_swing_walk,           0.f,   2.f);
+            ImGui::SliderFloat("Arm swing (run)",          &player.arm_swing_run,            0.f,   2.f);
+            ImGui::SliderFloat("Arm backswing scale",      &player.arm_swing_back_scale,     0.f,   3.f);
+            ImGui::SliderFloat("Arm swing elbow (stand)",  &player.arm_swing_elbow_stand,    0.f,   2.7f);
+            ImGui::SliderFloat("Arm swing elbow (walk)",   &player.arm_swing_elbow_walk,     0.f,   2.7f);
+            ImGui::SliderFloat("Arm swing elbow (run)",    &player.arm_swing_elbow_run,      0.f,   2.7f);
             ImGui::SliderFloat("Foot pin break force", &player.foot_pin_break_force, 1.f, 1e9f,
                                 "%.0f", ImGuiSliderFlags_Logarithmic);
             ImGui::SliderFloat("Bend frequency (Hz)", &player.joint_bend_hz,            0.1f, 3000.f,
@@ -158,6 +154,7 @@ void UIManager::draw() {
             ImGui::SliderFloat("Run air jump window",       &player.run_air_jump_window,       0.f,   1.f);
             ImGui::SliderFloat("Run foot point angle",      &player.run_foot_point_angle,     -1.5708f, 2.0f);
             ImGui::SliderFloat("Run trailing foot angle",   &player.run_trailing_foot_angle,  -1.5708f, 2.0f);
+            ImGui::SliderFloat("Run torso lean",            &player.run_torso_lean_angle,     -0.5f,   1.0f);
         }
         if (ImGui::CollapsingHeader("Jump")) {
             ImGui::SliderFloat("Jump impulse",              &player.jump_impulse,              0.f, 200000.f);

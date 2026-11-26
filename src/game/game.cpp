@@ -2,6 +2,8 @@
 #include <src/game/debug_draw.h>
 #include <imgui.h>
 #include <glm/gtx/rotate_vector.hpp>
+#include <tracy/Tracy.hpp>
+#include <tracy/TracyC.h>
 
 void Game::SDL_setup() {
     SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER);
@@ -59,6 +61,7 @@ void Game::run() {
         };
 
         client.resetInput();
+        TracyCZoneN(poll_zone, "Poll events", true);
         while (SDL_PollEvent(&e) != 0) {
             if (e.type == SDL_QUIT)
                 bQuit = true;
@@ -74,38 +77,30 @@ void Game::run() {
                 if (auto hit = physics_engine.body_at(mpos)) {
                     auto& body = physics_engine.world.bodies[*hit];
                     if (body.inv_mass > 0.f) {
-                        drag_body  = *hit;
-                        glm::vec2 r_local = glm::rotate(mpos - glm::vec2(body.position),
-                                                        -body.position.z);
-                        auto* f = new MouseDrag(&physics_engine.world, drag_body,
-                                                r_local, mpos, 20000.f);
-                        drag_force = f;
-                        physics_engine.world.add_force(std::unique_ptr<Force>(f));
+                        JointDef def;
+                        def.type          = JointType::Target;
+                        def.body_a        = *hit;
+                        def.anchor_a      = glm::rotate(mpos - glm::vec2(body.position), -body.position.z);
+                        def.target        = mpos;
+                        def.hertz         = 3.f;
+                        def.damping_ratio = 0.7f;
+                        drag_joint = physics_engine.add_joint(def);
                     }
                 }
             }
 
-            if (e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_LEFT && drag_force) {
-                physics_engine.world.remove_force(drag_force);
-                drag_force = nullptr;
-                drag_body  = ~0u;
+            if (e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_LEFT) {
+                physics_engine.remove_joint(drag_joint);
+                drag_joint = {};
             }
 
             engine.process_renderer_input(e);
             client.processSDLEvent(e);
         }
+        TracyCZoneEnd(poll_zone);
 
-        // Keep drag target in sync with mouse; cancel if body was removed.
-        if (drag_force) {
-            if (drag_body < physics_engine.world.bodies.size()
-                    && physics_engine.world.active[drag_body]) {
-                drag_force->target = physics_mouse();
-            } else {
-                physics_engine.world.remove_force(drag_force);
-                drag_force = nullptr;
-                drag_body  = ~0u;
-            }
-        }
+        // Keep drag target in sync with mouse (the joint goes away with its body)
+        physics_engine.set_joint_target(drag_joint, physics_mouse());
 
         auto input = client.inputManager.getInputs();
 
@@ -152,12 +147,16 @@ void Game::run() {
 
         std::chrono::microseconds elapsed{ 0 };
         auto end = std::chrono::system_clock::now();
-        while (fpsLimit && elapsed < frameTime) {
-            elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - lastFrame);
-            end = std::chrono::system_clock::now();
+        {
+            ZoneScopedN("Frame limiter");
+            while (fpsLimit && elapsed < frameTime) {
+                elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - lastFrame);
+                end = std::chrono::system_clock::now();
+            }
         }
 
         lastFrame = end;
+        FrameMark;
     }
 }
 

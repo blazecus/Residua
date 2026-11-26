@@ -151,14 +151,15 @@ void PhysicsEngine::apply_impulse_at(uint32_t id, glm::vec2 impulse, glm::vec2 w
 std::vector<ContactInfo> PhysicsEngine::get_contacts(uint32_t id) const
 {
     std::vector<ContactInfo> result;
-    for (auto& [key, points] : world.precomputed_contacts) {
+    for (auto& [key, points] : world.contacts) {
         if (points.empty()) continue;
         uint32_t a = (uint32_t)(key >> 32);
         uint32_t b = (uint32_t)(key & 0xFFFFFFFF);
         if (a != id && b != id) continue;
 
+        // Stored normals point from a to b
         uint32_t other = (a == id) ? b : a;
-        float    flip  = (a == id) ? 1.f : -1.f;
+        float    flip  = (a == id) ? -1.f : 1.f;
 
         // Pick the deepest point as the representative for this pair.
         const ManifoldPoint* best = &points[0];
@@ -179,8 +180,76 @@ bool PhysicsEngine::is_touching(uint32_t a, uint32_t b) const
 {
     uint64_t key_ab = ((uint64_t)a << 32) | b;
     uint64_t key_ba = ((uint64_t)b << 32) | a;
-    return world.precomputed_contacts.count(key_ab) ||
-           world.precomputed_contacts.count(key_ba);
+    return world.contacts.count(key_ab) ||
+           world.contacts.count(key_ba);
+}
+
+// ── Joints ─────────────────────────────────────────────────────────────────────
+
+JointId PhysicsEngine::add_joint(const JointDef& def)
+{
+    return world.add_joint(def);
+}
+
+void PhysicsEngine::remove_joint(JointId id)
+{
+    world.remove_joint(id);
+}
+
+bool PhysicsEngine::joint_valid(JointId id) const
+{
+    return world.joint_valid(id);
+}
+
+const JointDef& PhysicsEngine::joint_def(JointId id) const
+{
+    return world.joint(id).def;
+}
+
+void PhysicsEngine::set_joint_target_angle(JointId id, float angle)
+{
+    if (joint_valid(id)) world.joint(id).def.target_angle = angle;
+}
+
+void PhysicsEngine::set_joint_target(JointId id, glm::vec2 world_target)
+{
+    if (joint_valid(id)) world.joint(id).def.target = world_target;
+}
+
+void PhysicsEngine::set_joint_anchors(JointId id, glm::vec2 anchor_a, glm::vec2 anchor_b)
+{
+    if (!joint_valid(id)) return;
+    JointDef& def = world.joint(id).def;
+    def.anchor_a = anchor_a;
+    def.anchor_b = anchor_b;
+}
+
+void PhysicsEngine::set_joint_spring(JointId id, float hertz, float damping_ratio, float max_force)
+{
+    if (!joint_valid(id)) return;
+    JointDef& def = world.joint(id).def;
+    def.hertz         = hertz;
+    def.damping_ratio = damping_ratio;
+    def.max_force     = max_force;
+}
+
+glm::vec2 PhysicsEngine::get_joint_force(JointId id) const
+{
+    return joint_valid(id) ? world.joint(id).force : glm::vec2(0.f);
+}
+
+float PhysicsEngine::get_joint_torque(JointId id) const
+{
+    return joint_valid(id) ? world.joint(id).torque : 0.f;
+}
+
+float PhysicsEngine::joint_angular_mass(JointId id) const
+{
+    if (!joint_valid(id)) return 0.f;
+    const JointDef& def = world.joint(id).def;
+    float inv = def.angular_reaction ? world.bodies[def.body_a].inv_inertia : 0.f;
+    if (!def.world_anchored()) inv += world.bodies[def.body_b].inv_inertia;
+    return inv > 1e-8f && std::isfinite(inv) ? 1.f / inv : 0.f;
 }
 
 // ── Raycasts ───────────────────────────────────────────────────────────────────

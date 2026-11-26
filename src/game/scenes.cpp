@@ -1,6 +1,4 @@
 #include "scenes.h"
-#include <src/physics/joint.h>
-#include <src/physics/spring.h>
 #include <src/renderer/residua_engine.h>
 #include <fstream>
 #include <sstream>
@@ -85,6 +83,12 @@ static RigidBody make_body(const LoadedBodyImage& img, float x, float y,
     return rb;
 }
 
+// depends on physics backend
+static float stiffness_to_hertz(float stiffness, float inv_mass_sum) {
+    if (!(stiffness > 0.f) || !(inv_mass_sum > 0.f) || !std::isfinite(inv_mass_sum)) return 0.f;
+    return std::sqrt(stiffness * inv_mass_sum) / 6.28318530718f;
+}
+
 using Fields = std::unordered_map<std::string, std::string>;
 
 static Fields parse_fields(std::istringstream& ss) {
@@ -128,6 +132,20 @@ void SceneManager::load_file(const std::string& path) {
 
     std::vector<uint32_t> body_idx;
     std::unordered_map<std::string, LoadedBodyImage> img_cache;
+
+    auto add_spring = [&](uint32_t a, uint32_t b, glm::vec2 anchor_a, glm::vec2 anchor_b,
+                          float rest, float stiffness) {
+        const auto& bodies = physics->world.bodies;
+        JointDef def;
+        def.type        = JointType::Distance;
+        def.body_a      = a;
+        def.body_b      = b;
+        def.anchor_a    = anchor_a;
+        def.anchor_b    = anchor_b;
+        def.rest_length = rest;
+        def.hertz       = stiffness_to_hertz(stiffness, bodies[a].inv_mass + bodies[b].inv_mass);
+        physics->add_joint(def);
+    };
 
     std::string line;
     while (std::getline(file, line)) {
@@ -214,11 +232,8 @@ void SceneManager::load_file(const std::string& path) {
             if (iA < 0 || iA >= (int)body_idx.size()) continue;
             if (iB < 0 || iB >= (int)body_idx.size()) continue;
 
-            physics->world.add_force(
-                std::make_unique<Spring>(&physics->world,
-                    body_idx[iA], body_idx[iB],
-                    glm::vec2(rAx, rAy), glm::vec2(rBx, rBy),
-                    rest, stiffness));
+            add_spring(body_idx[iA], body_idx[iB], glm::vec2(rAx, rAy), glm::vec2(rBx, rBy),
+                       rest, stiffness);
         }
         else if (kw == "grid") {
             // soft body generation
@@ -268,25 +283,17 @@ void SceneManager::load_file(const std::string& path) {
 
             for (int r = 0; r < rows; r++)
                 for (int c = 0; c < cols - 1; c++)
-                    physics->world.add_force(std::make_unique<Spring>(
-                        &physics->world, gi(r,c), gi(r,c+1),
-                        glm::vec2(0.f), glm::vec2(0.f), rest_s, stiffness));
+                    add_spring(gi(r,c), gi(r,c+1), glm::vec2(0.f), glm::vec2(0.f), rest_s, stiffness);
 
             for (int r = 0; r < rows - 1; r++)
                 for (int c = 0; c < cols; c++)
-                    physics->world.add_force(std::make_unique<Spring>(
-                        &physics->world, gi(r,c), gi(r+1,c),
-                        glm::vec2(0.f), glm::vec2(0.f), rest_s, stiffness));
+                    add_spring(gi(r,c), gi(r+1,c), glm::vec2(0.f), glm::vec2(0.f), rest_s, stiffness);
 
             if (shear) {
                 for (int r = 0; r < rows - 1; r++) {
                     for (int c = 0; c < cols - 1; c++) {
-                        physics->world.add_force(std::make_unique<Spring>(
-                            &physics->world, gi(r,c), gi(r+1,c+1),
-                            glm::vec2(0.f), glm::vec2(0.f), rest_d, shear_k));
-                        physics->world.add_force(std::make_unique<Spring>(
-                            &physics->world, gi(r,c+1), gi(r+1,c),
-                            glm::vec2(0.f), glm::vec2(0.f), rest_d, shear_k));
+                        add_spring(gi(r,c),   gi(r+1,c+1), glm::vec2(0.f), glm::vec2(0.f), rest_d, shear_k);
+                        add_spring(gi(r,c+1), gi(r+1,c),   glm::vec2(0.f), glm::vec2(0.f), rest_d, shear_k);
                     }
                 }
             }
@@ -303,11 +310,19 @@ void SceneManager::load_file(const std::string& path) {
             if (iA < 0 || iA >= (int)body_idx.size()) continue;
             if (iB < 0 || iB >= (int)body_idx.size()) continue;
 
-            physics->world.add_force(
-                std::make_unique<DistanceJoint>(&physics->world,
-                    body_idx[iA], body_idx[iB],
-                    glm::vec2(rAx, rAy), glm::vec2(rBx, rBy),
-                    std::numeric_limits<float>::infinity(), bend));
+            // bend= is an angular stiffness holding the bodies' initial relative angle
+            const auto& bodies = physics->world.bodies;
+            const RigidBody& ba = bodies[body_idx[iA]];
+            const RigidBody& bb = bodies[body_idx[iB]];
+            JointDef def;
+            def.type         = JointType::Revolute;
+            def.body_a       = body_idx[iA];
+            def.body_b       = body_idx[iB];
+            def.anchor_a     = glm::vec2(rAx, rAy);
+            def.anchor_b     = glm::vec2(rBx, rBy);
+            def.target_angle = ba.position.z - bb.position.z;
+            def.hertz        = stiffness_to_hertz(bend, ba.inv_inertia + bb.inv_inertia);
+            physics->add_joint(def);
         }
     }
 }

@@ -1,7 +1,5 @@
 #include "physics_engine.h"
 #include "neighborhood_disconnector.h"
-#include "joint.h"
-#include "spring.h"
 #include "../renderer/residua_engine.h"
 #include <glm/gtx/rotate_vector.hpp>
 #include <cstring>
@@ -10,6 +8,7 @@
 #include <limits>
 #include <queue>
 #include <unordered_map>
+#include <tracy/Tracy.hpp>
 
 // -- Jagged line-cut fracture pattern -----------------------------------------
 /**
@@ -550,44 +549,30 @@ static void split_body_into_fragments(
         new_ids[ci] = engine.add_body(engine.engine_ref, std::move(new_rb));
     }
 
-    // Extract forces that reference the old body so remove_body doesn't delete them
-    std::vector<std::unique_ptr<Force>> to_reassign;
-    {
-        std::vector<std::unique_ptr<Force>> remaining;
-        for (auto& f : engine.world.forces) {
-            if (f->bodyA == old_id || f->bodyB == old_id)
-                to_reassign.push_back(std::move(f));
-            else
-                remaining.push_back(std::move(f));
+    // Move joints on the old body onto whichever fragment holds their anchor
+    auto& joints = engine.world.joints;
+    for (uint32_t j = 0; j < (uint32_t)joints.size(); j++) {
+        if (!joints[j].active) continue;
+        JointId  id  = { j, joints[j].generation };
+        JointDef def = joints[j].def;
+        bool on_a = def.body_a == old_id;
+        bool on_b = !def.world_anchored() && def.body_b == old_id;
+        if (!on_a && !on_b) continue;
+
+        if (on_a) {
+            // An angle spring has no anchor; keep it on the largest fragment
+            def.body_a = def.type == JointType::AngleSpring
+                ? new_ids[0]
+                : remap_anchor(def.anchor_a, old_id, components, comp_map,
+                               new_ids, new_com_local_arr, orig_com, bw, bh);
         }
-        engine.world.forces = std::move(remaining);
+        if (on_b)
+            def.body_b = remap_anchor(def.anchor_b, old_id, components, comp_map,
+                                      new_ids, new_com_local_arr, orig_com, bw, bh);
+        engine.world.set_joint_bodies(id, def.body_a, def.anchor_a, def.body_b, def.anchor_b);
     }
 
     engine.remove_body(old_id);
-
-    // Remap each extracted force to the correct new fragment and re-add
-    for (auto& f : to_reassign) {
-        if (auto* dj = dynamic_cast<DistanceJoint*>(f.get())) {
-            if (dj->bodyA == old_id)
-                dj->bodyA = remap_anchor(dj->rA_local, old_id, components, comp_map,
-                                         new_ids, new_com_local_arr, orig_com, bw, bh);
-            if (dj->bodyB == old_id)
-                dj->bodyB = remap_anchor(dj->rB_local, old_id, components, comp_map,
-                                         new_ids, new_com_local_arr, orig_com, bw, bh);
-        } else if (auto* sp = dynamic_cast<Spring*>(f.get())) {
-            if (sp->bodyA == old_id)
-                sp->bodyA = remap_anchor(sp->rA_local, old_id, components, comp_map,
-                                         new_ids, new_com_local_arr, orig_com, bw, bh);
-            if (sp->bodyB == old_id)
-                sp->bodyB = remap_anchor(sp->rB_local, old_id, components, comp_map,
-                                         new_ids, new_com_local_arr, orig_com, bw, bh);
-        } else {
-            // Fallback for other force types: assign to largest fragment (index 0)
-            if (f->bodyA == old_id) f->bodyA = new_ids[0];
-            if (f->bodyB == old_id) f->bodyB = new_ids[0];
-        }
-        engine.world.add_force(std::move(f));
-    }
 }
 
 /**
@@ -606,8 +591,6 @@ static void apply_line_crack_fracture(uint32_t body_id, glm::vec2 contact_world,
     uint32_t   bh  = bdi.body_h;
     if (bw == 0 || bh == 0) return;
 
-    // World -> body-local (COM-relative) space -- the same frame rb.shape is
-    // stored in, since line_crack_partition works directly against the mesh.
     float cos_a = std::cos(-rb.position.z);
     float sin_a = std::sin(-rb.position.z);
     glm::vec2 dw = contact_world - glm::vec2(rb.position);
@@ -637,6 +620,7 @@ static void apply_line_crack_fracture(uint32_t body_id, glm::vec2 contact_world,
  */
 void PhysicsEngine::fracture_dirty_bodies()
 {
+    ZoneScoped;
     // Apply physics-driven fractures from last frame's solve() pass.
     // Deduplicate per body: only apply the strongest impact per body per frame.
     if (!world.pending_fractures.empty()) {
@@ -713,16 +697,8 @@ void PhysicsEngine::fracture_dirty_bodies()
                 rb.inv_inertia = 1.f / rb.inertia;
             }
 
-            // upload new shape
+            // new outline; backends pick it up on their next step
             rb.generate_shape();
-            if (!rb.shape.empty()) {
-                auto* vert_dst = static_cast<glm::vec2*>(body_verts_buf.info.pMappedData);
-                uint32_t new_count = (uint32_t)rb.shape.size();
-                uint32_t upload_count = std::min(new_count, bdi.edge_count);
-                std::memcpy(vert_dst + bdi.edge_offset, rb.shape.data(),
-                            upload_count * sizeof(glm::vec2));
-                bdi.edge_count = upload_count;
-            }
 
             // patch sdf
             {

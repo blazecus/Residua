@@ -16,6 +16,28 @@ set(JSON_BuildTests OFF CACHE INTERNAL "")
 set(JSON_Install    OFF CACHE INTERNAL "")
 FetchContent_MakeAvailable(nlohmann_json)
 
+FetchContent_Declare(
+  box2d
+  GIT_REPOSITORY https://github.com/erincatto/box2d.git
+  GIT_TAG        v3.2.0
+  GIT_SHALLOW    TRUE
+)
+FetchContent_MakeAvailable(box2d)
+
+# Tracy profiler client. On demand: nothing is collected until the Tracy viewer connects.
+# The viewer has to be the same version (tools/tracy/tracy-profiler.exe)
+option(RESIDUA_TRACY "Build with the Tracy profiler client" ON)
+FetchContent_Declare(
+  tracy
+  GIT_REPOSITORY https://github.com/wolfpld/tracy.git
+  GIT_TAG        v0.14.1
+  GIT_SHALLOW    TRUE
+)
+set(TRACY_ENABLE    ${RESIDUA_TRACY} CACHE BOOL "" FORCE)
+set(TRACY_ON_DEMAND ON               CACHE BOOL "" FORCE)
+set(TRACY_ONLY_LOCALHOST ON          CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(tracy)
+
 set (CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/bin")
 set (CMAKE_LIBRARY_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/bin")
 
@@ -57,18 +79,16 @@ set(RESIDUA_COMMON_SOURCES
   src/physics/rigid_body.h
   src/physics/collision.cpp
   src/physics/collision.h
-  src/physics/manifold.cpp
-  src/physics/manifold.h
-  src/physics/force.h
-  src/physics/joint.cpp
   src/physics/joint.h
-  src/physics/spring.cpp
-  src/physics/spring.h
+  src/physics/physics_backend.h
   src/physics/physics_engine.cpp
   src/physics/physics_engine.h
   src/physics/particle_sim.cpp
   src/physics/particle_sim.h
   src/physics/physics_api.cpp
+  # src/physics/avbd/ is kept in the tree but not built: Box2D is the only backend
+  src/physics/box2d/box2d_backend.cpp
+  src/physics/box2d/box2d_backend.h
   src/physics/fracture.cpp
   src/physics/neighborhood_disconnector.cpp
   src/physics/neighborhood_disconnector.h
@@ -89,7 +109,7 @@ add_executable(Residua
 set_property(TARGET Residua PROPERTY CXX_STANDARD 20)
 target_compile_definitions(Residua PUBLIC GLM_FORCE_DEPTH_ZERO_TO_ONE)
 target_include_directories(Residua PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(Residua PUBLIC vma glm Vulkan::Vulkan fmt::fmt stb_image SDL2::SDL2 vkbootstrap imgui nlohmann_json::nlohmann_json)
+target_link_libraries(Residua PUBLIC vma glm Vulkan::Vulkan fmt::fmt stb_image SDL2::SDL2 vkbootstrap imgui nlohmann_json::nlohmann_json box2d::box2d Tracy::TracyClient)
 target_precompile_headers(Residua PUBLIC <optional> <vector> <memory> <string> <vector> <unordered_map> <glm/mat4x4.hpp> <glm/vec4.hpp> <vulkan/vulkan.h>)
 
 add_custom_command(TARGET Residua POST_BUILD

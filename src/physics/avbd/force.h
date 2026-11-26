@@ -70,6 +70,13 @@ inline glm::vec3 mat3_solve(Mat3 a, glm::vec3 b) {
 
 struct PhysicsWorld;
 
+struct AvbdBody {
+    glm::vec3 initial       {0.f};   
+    glm::vec3 inertial      {0.f}; 
+    glm::vec3 prev_velocity {0.f};
+    uint32_t  generation    {0}; 
+};
+
 struct Force {
     PhysicsWorld* world;
     uint32_t bodyA, bodyB;

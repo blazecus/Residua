@@ -62,11 +62,11 @@ struct PlayerCharacter {
     static constexpr uint32_t PLAYER_MASK  = ~PLAYER_LAYER;
 
     std::array<uint32_t,       (size_t)Limb::Count>  limbs;
-    std::array<DistanceJoint*, (size_t)Joint::Count> joint_ptrs;
+    std::array<JointId,  (size_t)Joint::Count> joint_ids;
 
     PhysicsEngine* pe { nullptr };
 
-    AngleAnchor* torso_anchor { nullptr };
+    JointId torso_anchor {};
 
     bool      foot_anchored_l      { false };
     bool      foot_anchored_r      { false };
@@ -79,8 +79,8 @@ struct PlayerCharacter {
     float     foot_pin_snap_dist   { 2.f };
     float     foot_ground_dist     { 0.5f };
 
-    DistanceJoint* foot_pin_joint_l { nullptr };
-    DistanceJoint* foot_pin_joint_r { nullptr };
+    JointId   foot_pin_joint_l {};
+    JointId   foot_pin_joint_r {};
     glm::vec2 foot_pin_normal_l {};   
     glm::vec2 foot_pin_normal_r {};
     float     pin_min_mass_ratio   { 0.25f };  
@@ -97,7 +97,7 @@ struct PlayerCharacter {
     bool foot_grounded(bool left) const;
     std::optional<float> sole_clearance(bool left, float max_dist, RaycastHit* hit_out = nullptr) const;
 
-    PlayerCharacter() { limbs.fill(INVALID); joint_ptrs.fill(nullptr); }
+    PlayerCharacter() { limbs.fill(INVALID); joint_ids.fill({}); }
 
     CharacterConfig char_config;
     std::unordered_map<std::string, LoadedBodyImage> limb_images;
@@ -164,7 +164,7 @@ struct PlayerCharacter {
     float run_drive_lift            { 1.f };  
     float run_swing_thigh_angle     { 1.745f };
     float run_tuck_knee_bend        { 1.656f };
-    float run_lift_speed            { 0.0f };
+    float run_lift_speed            { 12.0f };
     float run_flight_delay          { 0.075f };
     float run_step_ahead            { 10.f };
     float run_stop_speed            { 15.f };
@@ -178,7 +178,8 @@ struct PlayerCharacter {
     float run_airborne_delay        { 1.0f };  
     float run_air_jump_window       { 0.3f };  
     float run_foot_point_angle      { 0.7f };  
-    float run_trailing_foot_angle   { 0.7f }; 
+    float run_trailing_foot_angle   { 0.7f };
+    float run_torso_lean_angle      { 0.2f }; 
     float foot_angle_speed          { 40.f };
     float jump_impulse              { 100000.f };
     float jump_max_charge_time      { 0.25f };  
@@ -237,6 +238,14 @@ struct PlayerCharacter {
     std::array<float, JOINT_COUNT> joint_goal_angle{};
     float arm_angle_speed           { 30.f };
     float support_arm_offset_angle  { 1.309f };
+    bool  support_arm_hold          { false };  
+    bool  support_arm_hold_walk_stand { true };
+    float arm_swing_walk            { 0.8f }; 
+    float arm_swing_run             { 0.46f };
+    float arm_swing_back_scale      { 1.75f };
+    float arm_swing_elbow_stand     { 0.1f }; 
+    float arm_swing_elbow_walk      { 0.8f };
+    float arm_swing_elbow_run       { 1.4f };
     float turn_deadzone             { 1.f };   
 
     glm::vec2 aim_pos {};
@@ -249,6 +258,8 @@ struct PlayerCharacter {
     float    joint_bend_max_accel     { 1e8f };
 
     void animate_left_arm();
+    void swing_left_arm();
+    void hold_support_arm();
     void animate_right_arm();
 
     void apply_inputs(float move_dir, bool walking, bool jump, glm::vec2 aim_pos);
@@ -363,7 +374,7 @@ private:
     float     run_travel_dir()   const;
     float     run_stop_scale()   const;
 
-    DistanceJoint*& foot_pin_joint(bool left)       { return left ? foot_pin_joint_l : foot_pin_joint_r; }
+    JointId&  foot_pin_joint(bool left)       { return left ? foot_pin_joint_l : foot_pin_joint_r; }
     glm::vec2&      foot_pin_normal(bool left)      { return left ? foot_pin_normal_l : foot_pin_normal_r; }
     bool      foot_pin_alive(bool left) const;
     bool      pin_to_dynamic(bool left, const RaycastHit& hit);

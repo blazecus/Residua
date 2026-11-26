@@ -1,5 +1,5 @@
 #include "spring.h"
-#include "physics_world.h"
+#include "../physics_world.h"
 #include <glm/gtx/rotate_vector.hpp>
 
 Spring::Spring(PhysicsWorld* world, uint32_t bodyA, uint32_t bodyB,

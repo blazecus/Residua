@@ -4,16 +4,17 @@
 #include "../renderer/vk_images.h"
 #include "../renderer/vk_pipelines.h"
 #include "../renderer/vk_initializers.h"
-#include "manifold.h"
+#include "box2d/box2d_backend.h"
 #include <fmt/core.h>
 #include <cassert>
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
 #include <glm/gtx/rotate_vector.hpp>
+#include <tracy/Tracy.hpp>
 
 
-static VkPipeline make_compute_pipeline(VkDevice device, const char* spv,
+VkPipeline make_compute_pipeline(VkDevice device, const char* spv,
                                         VkPipelineLayout layout)
 {
     VkShaderModule mod;
@@ -122,11 +123,6 @@ void PhysicsEngine::grow_sdf_buffer(ResiduaEngine* engine, uint32_t needed_float
     sdf_data_buf   = new_buf;
     cap_sdf_floats = new_cap;
 
-    if (manifold_gen_desc != VK_NULL_HANDLE) {
-        DescriptorWriter w;
-        w.write_buffer(1, sdf_data_buf.buffer, cap_sdf_floats * sizeof(float), 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-        w.update_set(engine->_device, manifold_gen_desc);
-    }
     if (draw_desc != VK_NULL_HANDLE) {
         DescriptorWriter w;
         w.write_buffer(4, sdf_data_buf.buffer, cap_sdf_floats * sizeof(float), 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
@@ -223,125 +219,16 @@ void PhysicsEngine::init(ResiduaEngine* engine)
         w.update_set(device, gap_fill_desc);
     }
 
-    // ── Manifold-gen pipeline ─────────────────────────────────────────────────
-    {
-        auto& pl = manifold_gen_pl;
-        DescriptorLayoutBuilder b;
-        b.add_binding(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); // body_info_buf
-        b.add_binding(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); // sdf_data_buf
-        b.add_binding(2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); // body_verts_buf
-        b.add_binding(3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); // pair_buf
-        b.add_binding(4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); // contact_buf
-        b.add_binding(5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); // counter_buf
-        pl.desc_layout = b.build(device, VK_SHADER_STAGE_COMPUTE_BIT);
-
-        struct MgenPC { uint32_t pair_count; uint32_t max_contacts; float sdf_scale; };
-        VkPushConstantRange pc { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(MgenPC) };
-        VkPipelineLayoutCreateInfo li {
-            .sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            .setLayoutCount         = 1,
-            .pSetLayouts            = &pl.desc_layout,
-            .pushConstantRangeCount = 1,
-            .pPushConstantRanges    = &pc,
-        };
-        VK_CHECK(vkCreatePipelineLayout(device, &li, nullptr, &pl.layout));
-        pl.pipeline = make_compute_pipeline(device,
-            "../shaders/manifold_gen.comp.spv", pl.layout);
-
-        manifold_gen_desc = desc_allocator.allocate(device, pl.desc_layout);
-
-        body_info_buf = engine->create_buffer(
-            MAX_GPU_BODIES   * sizeof(GPUBodyInfo),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
-        body_verts_buf = engine->create_buffer(
-            MAX_GPU_VERTS    * sizeof(glm::vec2),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
-        pair_buf = engine->create_buffer(
-            MAX_GPU_PAIRS    * sizeof(GPUPair),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
-        contact_buf = engine->create_buffer(
-            MAX_GPU_CONTACTS * sizeof(GPUContact),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_GPU_TO_CPU);
-        counter_buf = engine->create_buffer(
-            sizeof(uint32_t),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_GPU_TO_CPU);
-
-        DescriptorWriter w;
-        w.write_buffer(0, body_info_buf.buffer,  MAX_GPU_BODIES   * sizeof(GPUBodyInfo), 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-        w.write_buffer(1, sdf_data_buf.buffer,   cap_sdf_floats   * sizeof(float),       0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-        w.write_buffer(2, body_verts_buf.buffer, MAX_GPU_VERTS    * sizeof(glm::vec2),   0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-        w.write_buffer(3, pair_buf.buffer,       MAX_GPU_PAIRS    * sizeof(GPUPair),     0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-        w.write_buffer(4, contact_buf.buffer,    MAX_GPU_CONTACTS * sizeof(GPUContact),  0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-        w.write_buffer(5, counter_buf.buffer,    sizeof(uint32_t),                       0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-        w.update_set(device, manifold_gen_desc);
-    }
-
-    // ── Body-coloring pipeline (Jones-Plassmann) ─────────────────────────────
-    {
-        auto& pl = coloring_pl;
-        DescriptorLayoutBuilder b;
-        b.add_binding(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); // adj_offsets
-        b.add_binding(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); // adj_list
-        b.add_binding(2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); // priorities
-        b.add_binding(3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); // active_flags
-        b.add_binding(4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); // colors
-        pl.desc_layout = b.build(device, VK_SHADER_STAGE_COMPUTE_BIT);
-
-        VkPushConstantRange pc { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t) };
-        VkPipelineLayoutCreateInfo li {
-            .sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            .setLayoutCount         = 1,
-            .pSetLayouts            = &pl.desc_layout,
-            .pushConstantRangeCount = 1,
-            .pPushConstantRanges    = &pc,
-        };
-        VK_CHECK(vkCreatePipelineLayout(device, &li, nullptr, &pl.layout));
-        pl.pipeline = make_compute_pipeline(device,
-            "../shaders/body_coloring.comp.spv", pl.layout);
-
-        col_adj_offsets_buf = engine->create_buffer(
-            (MAX_COLOR_BODIES + 1) * sizeof(uint32_t),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
-        col_adj_list_buf = engine->create_buffer(
-            MAX_COLOR_ADJ * sizeof(uint32_t),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
-        col_priorities_buf = engine->create_buffer(
-            MAX_COLOR_BODIES * sizeof(uint32_t),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
-        col_active_buf = engine->create_buffer(
-            MAX_COLOR_BODIES * sizeof(uint32_t),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
-        col_colors_buf = engine->create_buffer(
-            MAX_COLOR_BODIES * sizeof(uint32_t),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VMA_MEMORY_USAGE_CPU_ONLY);
-
-        coloring_desc = desc_allocator.allocate(device, pl.desc_layout);
-        DescriptorWriter w;
-        w.write_buffer(0, col_adj_offsets_buf.buffer, (MAX_COLOR_BODIES+1)*sizeof(uint32_t), 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-        w.write_buffer(1, col_adj_list_buf.buffer,    MAX_COLOR_ADJ*sizeof(uint32_t),        0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-        w.write_buffer(2, col_priorities_buf.buffer,  MAX_COLOR_BODIES*sizeof(uint32_t),     0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-        w.write_buffer(3, col_active_buf.buffer,      MAX_COLOR_BODIES*sizeof(uint32_t),     0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-        w.write_buffer(4, col_colors_buf.buffer,      MAX_COLOR_BODIES*sizeof(uint32_t),     0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-        w.update_set(device, coloring_desc);
-    }
-
     particle_sim.init(engine, output_screen.imageView);
     particle_sim.setup_collision_image(velocity_image.imageView);
 
     engine->_mainDeletionQueue.push_function([this, device]() {
-        vkDestroyPipeline(device, draw_pl.pipeline,              nullptr);
-        vkDestroyPipeline(device, gap_fill_pl.pipeline,          nullptr);
-        vkDestroyPipeline(device, manifold_gen_pl.pipeline,      nullptr);
-        vkDestroyPipeline(device, coloring_pl.pipeline,          nullptr);
-        vkDestroyPipelineLayout(device, draw_pl.layout,              nullptr);
-        vkDestroyPipelineLayout(device, gap_fill_pl.layout,          nullptr);
-        vkDestroyPipelineLayout(device, manifold_gen_pl.layout,      nullptr);
-        vkDestroyPipelineLayout(device, coloring_pl.layout,          nullptr);
-        vkDestroyDescriptorSetLayout(device, draw_pl.desc_layout,         nullptr);
-        vkDestroyDescriptorSetLayout(device, gap_fill_pl.desc_layout,     nullptr);
-        vkDestroyDescriptorSetLayout(device, manifold_gen_pl.desc_layout, nullptr);
-        vkDestroyDescriptorSetLayout(device, coloring_pl.desc_layout,     nullptr);
+        vkDestroyPipeline(device, draw_pl.pipeline,     nullptr);
+        vkDestroyPipeline(device, gap_fill_pl.pipeline, nullptr);
+        vkDestroyPipelineLayout(device, draw_pl.layout,     nullptr);
+        vkDestroyPipelineLayout(device, gap_fill_pl.layout, nullptr);
+        vkDestroyDescriptorSetLayout(device, draw_pl.desc_layout,     nullptr);
+        vkDestroyDescriptorSetLayout(device, gap_fill_pl.desc_layout, nullptr);
         desc_allocator.destroy_pool(device);
     });
 }
@@ -368,22 +255,7 @@ uint32_t PhysicsEngine::add_body(ResiduaEngine* engine, RigidBody body)
     if (slot >= (uint32_t)body_draw_info.size())
         body_draw_info.resize(slot + 1);
 
-    const uint32_t edge_count = (uint32_t)body.shape.size();
-    uint32_t edge_offset;
-    BodyGPUInfo& existing = body_draw_info[slot];
-    if (existing.edge_count == edge_count && existing.edge_offset < next_vert) {
-        // Reuse the vertex slot from when this body index was previously occupied.
-        edge_offset = existing.edge_offset;
-    } else {
-        edge_offset = next_vert;
-        next_vert += edge_count;
-    }
-
-    body_draw_info[slot] = { pixel_offset, flipped_pixel_offset, w, h, sdf_offset, edge_offset, edge_count };
-
-    // Upload local-space polygon vertices for this body.
-    auto* vert_dst = static_cast<glm::vec2*>(body_verts_buf.info.pMappedData);
-    std::memcpy(vert_dst + edge_offset, body.shape.data(), edge_count * sizeof(glm::vec2));
+    body_draw_info[slot] = { pixel_offset, flipped_pixel_offset, w, h, sdf_offset };
 
     auto* px_dst = static_cast<glm::vec4*>(pixel_colors_buf.info.pMappedData);
     std::memcpy(px_dst + pixel_offset, body.sprite.pixels.data(), n * sizeof(glm::vec4));
@@ -414,9 +286,6 @@ void PhysicsEngine::mirror_body_x(uint32_t idx)
     // Collision polygon: mirror, then reverse to keep the original winding
     for (glm::vec2& v : rb.shape) v.x = -v.x;
     std::reverse(rb.shape.begin(), rb.shape.end());
-    uint32_t vert_count = std::min((uint32_t)rb.shape.size(), bdi.edge_count);
-    auto* vert_dst = static_cast<glm::vec2*>(body_verts_buf.info.pMappedData);
-    std::memcpy(vert_dst + bdi.edge_offset, rb.shape.data(), vert_count * sizeof(glm::vec2));
 
     // SDF: texel i stores the distance at i + 0.5, so reversing each row is an exact mirror
     for (uint32_t y = 0; y < rb.sdf_h; y++)
@@ -449,14 +318,7 @@ uint32_t PhysicsEngine::add_static_rect(ResiduaEngine* engine, glm::vec2 center,
     if (slot >= (uint32_t)body_draw_info.size())
         body_draw_info.resize(slot + 1);
 
-    const uint32_t edge_offset = next_vert;
-    const uint32_t edge_count  = (uint32_t)body.shape.size();
-    next_vert += edge_count;
-
-    body_draw_info[slot] = { pixel_offset, flipped_pixel_offset, iw, ih, sdf_offset, edge_offset, edge_count };
-
-    auto* vert_dst = static_cast<glm::vec2*>(body_verts_buf.info.pMappedData);
-    std::memcpy(vert_dst + edge_offset, body.shape.data(), edge_count * sizeof(glm::vec2));
+    body_draw_info[slot] = { pixel_offset, flipped_pixel_offset, iw, ih, sdf_offset };
 
     auto* px_dst = static_cast<glm::vec4*>(pixel_colors_buf.info.pMappedData);
     std::memcpy(px_dst + pixel_offset,         body.sprite.pixels.data(), n * sizeof(glm::vec4));
@@ -473,20 +335,22 @@ void PhysicsEngine::remove_body(uint32_t idx)
     world.remove_body(idx);
 }
 
+PhysicsEngine::PhysicsEngine()
+    : box2d(std::make_unique<Box2DBackend>())
+{
+}
+
+PhysicsEngine::~PhysicsEngine() = default;
+
 void PhysicsEngine::clear()
 {
-    world.bodies.clear();
-    world.active.clear();
-    world.open_slots.clear();
-    world.forces.clear();
-    world.colors.clear();
-    world.precomputed_contacts.clear();
-    world.max_color = 0;
+    world.clear();
 
     next_pixel     = 0;
     next_sdf_float = 0;
-    next_vert      = 0;
     body_draw_info.clear();
+
+    box2d->reset();
 }
 
 std::optional<uint32_t> PhysicsEngine::body_at(glm::vec2 world_pos) const
@@ -515,10 +379,7 @@ std::optional<uint32_t> PhysicsEngine::body_at(glm::vec2 world_pos) const
 
 void PhysicsEngine::dispatch(VkCommandBuffer cmd, float dt)
 {
-    world.prepare();
-    run_coloring();
-    run_manifold_gen();
-    world.solve(dt);
+    step_physics(dt);
     upload_draw_data();
 
     // Clear output_screen and velocity_image before drawing.
@@ -579,206 +440,9 @@ void PhysicsEngine::dispatch(VkCommandBuffer cmd, float dt)
     // particle_sim.dispatch_render(cmd);
 }
 
-void PhysicsEngine::run_coloring()
-{
-    const uint32_t body_count = (uint32_t)world.bodies.size();
-    if (body_count > MAX_COLOR_BODIES || coloring_pl.pipeline == VK_NULL_HANDLE) {
-        printf("too many bodies");
-        world.colors.clear();
-        return;
-    }
-
-    std::vector<std::vector<uint32_t>> adj(body_count);
-    for (const auto& f : world.forces) {
-        if (!f) continue;
-        uint32_t a = f->bodyA, b = f->bodyB;
-        if (a >= body_count || b >= body_count) continue;
-        if (world.bodies[a].inv_mass == 0.f || world.bodies[b].inv_mass == 0.f) continue;
-        adj[a].push_back(b);
-        adj[b].push_back(a);
-    }
-
-    auto* off_ptr = static_cast<uint32_t*>(col_adj_offsets_buf.info.pMappedData);
-    auto* lst_ptr = static_cast<uint32_t*>(col_adj_list_buf.info.pMappedData);
-    auto* pri_ptr = static_cast<uint32_t*>(col_priorities_buf.info.pMappedData);
-    auto* act_ptr = static_cast<uint32_t*>(col_active_buf.info.pMappedData);
-
-    uint32_t adj_total = 0;
-    for (uint32_t i = 0; i < body_count; i++) {
-        off_ptr[i] = adj_total;
-        if (adj_total + (uint32_t)adj[i].size() <= MAX_COLOR_ADJ) {
-            for (uint32_t nb : adj[i]) lst_ptr[adj_total++] = nb;
-        } else {
-            adj_total = MAX_COLOR_ADJ;
-        }
-    }
-    off_ptr[body_count] = adj_total;
-
-    for (uint32_t i = 0; i < body_count; i++) {
-        pri_ptr[i] = (uint32_t)rand();
-        act_ptr[i] = (world.active[i] && world.bodies[i].inv_mass > 0.f) ? 1u : 0u;
-    }
-
-    engine_ref->immediate_submit([&](VkCommandBuffer icmd) {
-        vkCmdFillBuffer(icmd, col_colors_buf.buffer, 0,
-                        body_count * sizeof(uint32_t), 0u);
-
-        VkBufferMemoryBarrier2 pre_barriers[5] = {
-            {
-                .sType         = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
-                .srcStageMask  = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                .dstStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
-                .buffer = col_colors_buf.buffer, .offset = 0, .size = VK_WHOLE_SIZE,
-            },
-            {
-                .sType         = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
-                .srcStageMask  = VK_PIPELINE_STAGE_2_HOST_BIT,
-                .srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT,
-                .dstStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
-                .buffer = col_adj_offsets_buf.buffer, .offset = 0, .size = VK_WHOLE_SIZE,
-            },
-            {
-                .sType         = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
-                .srcStageMask  = VK_PIPELINE_STAGE_2_HOST_BIT,
-                .srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT,
-                .dstStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
-                .buffer = col_adj_list_buf.buffer, .offset = 0, .size = VK_WHOLE_SIZE,
-            },
-            {
-                .sType         = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
-                .srcStageMask  = VK_PIPELINE_STAGE_2_HOST_BIT,
-                .srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT,
-                .dstStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
-                .buffer = col_priorities_buf.buffer, .offset = 0, .size = VK_WHOLE_SIZE,
-            },
-            {
-                .sType         = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
-                .srcStageMask  = VK_PIPELINE_STAGE_2_HOST_BIT,
-                .srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT,
-                .dstStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
-                .buffer = col_active_buf.buffer, .offset = 0, .size = VK_WHOLE_SIZE,
-            },
-        };
-        VkDependencyInfo pre_dep {
-            .sType                    = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            .bufferMemoryBarrierCount  = 5,
-            .pBufferMemoryBarriers     = pre_barriers,
-        };
-        vkCmdPipelineBarrier2(icmd, &pre_dep);
-
-        vkCmdBindPipeline(icmd, VK_PIPELINE_BIND_POINT_COMPUTE, coloring_pl.pipeline);
-        vkCmdBindDescriptorSets(icmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-            coloring_pl.layout, 0, 1, &coloring_desc, 0, nullptr);
-        vkCmdPushConstants(icmd, coloring_pl.layout,
-            VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t), &body_count);
-
-        const uint32_t groups = (body_count + 63) / 64;
-        for (uint32_t iter = 0; iter < COLOR_JP_ITERS; iter++) {
-            vkCmdDispatch(icmd, groups, 1, 1);
-            if (iter + 1 < COLOR_JP_ITERS) {
-                VkBufferMemoryBarrier2 iter_barrier {
-                    .sType         = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
-                    .srcStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                    .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
-                    .dstStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                    .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
-                    .buffer = col_colors_buf.buffer, .offset = 0, .size = VK_WHOLE_SIZE,
-                };
-                VkDependencyInfo iter_dep {
-                    .sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                    .bufferMemoryBarrierCount = 1,
-                    .pBufferMemoryBarriers    = &iter_barrier,
-                };
-                vkCmdPipelineBarrier2(icmd, &iter_dep);
-            }
-        }
-    });
-
-    auto* col_ptr = static_cast<const uint32_t*>(col_colors_buf.info.pMappedData);
-    world.colors.assign(col_ptr, col_ptr + body_count);
-    world.max_color = 0;
-    for (uint32_t i = 0; i < body_count; i++)
-        if (world.colors[i] != 0xFFFFFFFFu && world.colors[i] > world.max_color)
-            world.max_color = world.colors[i];
-}
-
-void PhysicsEngine::run_manifold_gen()
-{
-    auto* body_info_ptr = static_cast<GPUBodyInfo*>(body_info_buf.info.pMappedData);
-    auto* pair_ptr      = static_cast<GPUPair*>(pair_buf.info.pMappedData);
-    uint32_t pair_count = 0;
-
-    for (uint32_t i = 0; i < (uint32_t)world.bodies.size(); i++) {
-        if (i >= MAX_GPU_BODIES) break;
-        const RigidBody& rb = world.bodies[i];
-        const BodyGPUInfo& info = (i < body_draw_info.size()) ? body_draw_info[i] : BodyGPUInfo{};
-        body_info_ptr[i] = {
-            glm::vec2(rb.position),
-            rb.position.z,
-            info.edge_offset,
-            info.edge_count,
-            info.sdf_offset,
-            rb.sdf_w,
-            rb.sdf_h,
-            rb.com_local,
-        };
-    }
-
-    for (const auto& f : world.forces) {
-        auto* m = dynamic_cast<Manifold*>(f.get());
-        if (!m || pair_count >= MAX_GPU_PAIRS) continue;
-        pair_ptr[pair_count++] = { m->bodyA, m->bodyB };
-    }
-
-    if (pair_count > 0) {
-        *static_cast<uint32_t*>(counter_buf.info.pMappedData) = 0u;
-
-        struct MgenPC { uint32_t pair_count; uint32_t max_contacts; float sdf_scale; }
-            pc { pair_count, MAX_GPU_CONTACTS, (float)SDF_SCALE };
-
-        engine_ref->immediate_submit([&, pc](VkCommandBuffer icmd) {
-            vkCmdBindPipeline(icmd, VK_PIPELINE_BIND_POINT_COMPUTE, manifold_gen_pl.pipeline);
-            vkCmdBindDescriptorSets(icmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                manifold_gen_pl.layout, 0, 1, &manifold_gen_desc, 0, nullptr);
-            vkCmdPushConstants(icmd, manifold_gen_pl.layout,
-                VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-            vkCmdDispatch(icmd, (pair_count + 63) / 64, 1, 1);
-        });
-
-        uint32_t num_contacts = std::min(
-            *static_cast<uint32_t*>(counter_buf.info.pMappedData),
-            MAX_GPU_CONTACTS);
-
-        auto* contacts = static_cast<GPUContact*>(contact_buf.info.pMappedData);
-
-        std::unordered_map<uint64_t, std::vector<ManifoldPoint>> raw;
-        for (uint32_t ci = 0; ci < num_contacts; ci++) {
-            const GPUContact& gc = contacts[ci];
-            uint64_t key = ((uint64_t)gc.body_a << 32) | gc.body_b;
-            raw[key].push_back({ gc.world_pt, gc.normal, gc.depth });
-        }
-
-        for (auto& [key, pts] : raw) {
-            if (pts.empty()) continue;
-            world.precomputed_contacts[key] = std::move(pts);
-        }
-
-        world.stats.gpu_contacts = num_contacts;
-    }
-
-    world.stats.gpu_pairs      = pair_count;
-    world.stats.gpu_verts      = next_vert;
-    world.stats.gpu_sdf_floats = next_sdf_float;
-}
-
 void PhysicsEngine::upload_draw_data()
 {
+    ZoneScoped;
     auto* rb_ptr     = static_cast<RigidBodyDrawGPU*>(rb_draw_buf.info.pMappedData);
     auto* active_ptr = static_cast<uint32_t*>(active_indices_buf.info.pMappedData);
 
@@ -867,12 +531,31 @@ void PhysicsEngine::run_draw(VkCommandBuffer cmd, uint32_t count, uint32_t offse
     vkCmdPipelineBarrier2(cmd, &dep2);
 }
 
+// External forces and angular damping, applied before Box2D steps
+void PhysicsEngine::apply_body_forces(float dt)
+{
+    for (uint32_t i = 0; i < (uint32_t)world.bodies.size(); i++) {
+        if (!world.active[i]) continue;
+        RigidBody& rb = world.bodies[i];
+        if (rb.inv_mass > 0.f) {
+            rb.velocity.z *= rb.angular_damping;
+            rb.velocity.x += rb.ext_force.x * rb.inv_mass * dt;
+            rb.velocity.y += rb.ext_force.y * rb.inv_mass * dt;
+            if (rb.ext_torque != 0.f) rb.velocity.z += rb.ext_torque * rb.inv_inertia * dt;
+        }
+        rb.ext_force  = { 0.f, 0.f };
+        rb.ext_torque = 0.f;
+    }
+}
+
 void PhysicsEngine::step_physics(float dt)
 {
-    world.prepare();
-    run_coloring();      
-    run_manifold_gen(); 
-    world.solve(dt);
+    ZoneScoped;
+    world.last_dt = dt;
+    apply_body_forces(dt);
+    { ZoneScopedN("Prepare queries"); world.prepare_queries(); }   // LBVH for raycasts
+    box2d->step(world, dt);
+    world.stats.gpu_sdf_floats = next_sdf_float;
 }
 
 PhysicsStats PhysicsEngine::get_stats(){
