@@ -15,10 +15,12 @@ void SceneManager::init(PhysicsEngine* phys, ResiduaEngine* eng,
     physics = phys; engine = eng;
     ball_image = ball; cshape = cs; star = st;
     player.load_assets();
+    ragdoll.load_assets();
 }
 
 void SceneManager::clear() {
     player.despawn();
+    ragdoll.despawn();
     physics->clear();
     current_scene = -1;
 }
@@ -31,13 +33,33 @@ void SceneManager::apply_inputs(const InputManager::Inputs& inputs, glm::vec2 ai
         inputs.blou(InputManager::JUMP),
         aim_pos
     );
+    ragdoll.apply_inputs(
+        inputs.flou(InputManager::RIGHT) - inputs.flou(InputManager::LEFT),
+        inputs.blou(InputManager::CROUCH),
+        aim_pos
+    );
+}
+
+void SceneManager::set_use_ragdoll(bool ragdoll_on) {
+    if (ragdoll_on == use_ragdoll) return;
+    use_ragdoll = ragdoll_on;
+    if (ragdoll_on && player.is_valid()) {
+        glm::vec2 pos = player.position();
+        player.despawn();
+        ragdoll.spawn(*physics, *engine, pos);
+    } else if (!ragdoll_on && ragdoll.is_valid()) {
+        glm::vec2 pos = ragdoll.position();
+        ragdoll.despawn();
+        player.spawn(*physics, *engine, pos);
+    }
 }
 
 void SceneManager::update(float dt, bool apply_controls) {
     player.update(dt, apply_controls);
+    ragdoll.update(dt, apply_controls);
 
-    if (player.is_valid()) {
-        glm::vec2 ppos = player.position();
+    if (player.is_valid() || ragdoll.is_valid()) {
+        glm::vec2 ppos = ragdoll.is_valid() ? ragdoll.position() : player.position();
         float max_x = world_w - float(PHYSICS_WIDTH);
         float max_y = world_h - float(PHYSICS_HEIGHT);
         camera_offset.x = std::clamp(ppos.x - float(PHYSICS_WIDTH)  * 0.5f, 0.f, std::max(0.f, max_x));
@@ -56,7 +78,6 @@ uint32_t SceneManager::spawn_body(const LoadedBodyImage& img, glm::vec2 world_po
     rb.sprite = img;
     rb.compute_mass_properties();
     rb.generate_shape();
-    rb.generate_sdf();
     rb.position            = glm::vec3(world_pos, 0.f);
     rb.fracture_threshold  = 100000000.f; // raised 10x -- bodies were fracturing too easily
     return physics->add_body(engine, std::move(rb));
@@ -76,7 +97,6 @@ static RigidBody make_body(const LoadedBodyImage& img, float x, float y,
     rb.density  = density;
     rb.compute_mass_properties(density);
     rb.generate_shape();
-    rb.generate_sdf();
     rb.position = glm::vec3(x, y, 0.f);
     if (is_static)
         rb.mass = rb.inertia = rb.inv_mass = rb.inv_inertia = 0.f;
@@ -165,7 +185,8 @@ void SceneManager::load_file(const std::string& path) {
             auto f = parse_fields(ss);
             float x = getf(f, "x", float(PHYSICS_WIDTH)  * 0.5f);
             float y = getf(f, "y", float(PHYSICS_HEIGHT) * 0.5f);
-            player.spawn(*physics, *engine, {x, y});
+            if (use_ragdoll) ragdoll.spawn(*physics, *engine, {x, y});
+            else             player.spawn(*physics, *engine, {x, y});
         }
         else if (kw == "rect") {
             auto f = parse_fields(ss);

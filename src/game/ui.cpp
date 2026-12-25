@@ -24,6 +24,10 @@ void UIManager::draw() {
         if (i + 1 < NUM_SCENES) ImGui::SameLine();
     }
 
+    ImGui::SeparatorText("Character");
+    bool use_ragdoll = scenes->use_ragdoll;
+    if (ImGui::Checkbox("Ragdoll controller", &use_ragdoll)) scenes->set_use_ragdoll(use_ragdoll);
+
     ImGui::SeparatorText("World");
     ImGui::SliderFloat("Gravity", &w.gravity, 0.f, 500.f);
     ImGui::SliderInt("Substeps", &physics->box2d->substeps, 1, 32);
@@ -32,18 +36,20 @@ void UIManager::draw() {
     const PhysicsStats& s = w.stats;
     ImGui::Text("Frametime: %.2f ms", engine->stats.frametime);
     ImGui::Text("Bodies:    %u", s.num_bodies);
-    ImGui::Text("Joints:    %u", s.num_forces);
+    ImGui::Text("Joints:    %u", s.num_joints);
     ImGui::Text("Contacts:  %u", s.num_contacts);
-    ImGui::Text("LBVH:      %.2f ms", s.lbvh_ms);
-    ImGui::Text("Step:      %.2f ms", s.solver_ms);
+    ImGui::Text("Step:      %.2f ms", s.step_ms);
 
     ImGui::SeparatorText("GPU");
-    ImGui::Text("SDF:       %u / %u KB",
-        s.gpu_sdf_floats * 4 / 1024,
-        physics->cap_sdf_floats * 4 / 1024);
     ImGui::Text("Particles: %u / %u", physics->particle_sim.particle_count(), MAX_PARTICLES);
 
     ImGui::End();
+
+    if (scenes->ragdoll.is_valid()) {
+        ImGui::Begin("Ragdoll");
+        scenes->ragdoll.draw_ui();
+        ImGui::End();
+    }
 
     PlayerCharacter& player = scenes->player;
     if (player.is_valid()) {
@@ -76,11 +82,15 @@ void UIManager::draw() {
             ImGui::SliderFloat("Run back leg angle speed",  &player.backward_run_leg_angle_speed, 1.f, 50.f);
             ImGui::SliderFloat("Walk swing knee bend",      &player.recovery_bend_angle,       0.f,  3.14f);
             ImGui::SliderFloat("Walk back swing knee bend", &player.backward_swing_knee_bend,  0.f,  3.14f);
-            ImGui::SliderFloat("Swing search offset X",     &player.swing_search_offset_x,     0.f, 30.f);
+            ImGui::SliderFloat("Walk stride",               &player.walk_stride,               1.f, 30.f);
+            ImGui::SliderFloat("Walk back stride",          &player.backward_stride,           1.f, 30.f);
+            ImGui::SliderFloat("Walk hip height",           &player.walk_hip_height,           8.f, 16.f);
+            ImGui::SliderFloat("Walk back hip height",      &player.backward_hip_height,       8.f, 16.f);
+            ImGui::SliderFloat("Walk hip bob",              &player.walk_hip_bob,              0.f,  3.f);
+            ImGui::SliderFloat("Step land window",          &player.step_land_window,          0.f,  1.f);
+            ImGui::SliderFloat("Climb probe reach (walk)",  &player.swing_search_offset_x,     0.f, 30.f);
             ImGui::SliderFloat("Swing search back",         &player.swing_search_back,         0.f, 30.f);
-            ImGui::SliderFloat("Stance lean angle",         &player.stance_lean_angle,         0.f,  3.14f);
             ImGui::SliderFloat("Swing thigh forward angle", &player.swing_thigh_forward_angle, 0.f,  3.14f);
-            ImGui::SliderFloat("Trailing kick angle",       &player.trailing_kick_angle,       0.f,  3.14f);
             ImGui::SliderFloat("Foot land dist",            &player.foot_land_dist,            0.f, 20.f);
         }
         if (ImGui::CollapsingHeader("Standing")) {
@@ -102,7 +112,6 @@ void UIManager::draw() {
             ImGui::SliderFloat("Step up calf angle",        &player.step_up_calf_angle,       -1.f,  2.5f);
             ImGui::SliderFloat("Step up tuck end",          &player.step_up_tuck_end,          0.05f, 1.f);
             ImGui::SliderFloat("Step up extend start",      &player.step_up_extend_start,      0.05f, 1.f);
-            ImGui::SliderFloat("Step up stance lean",       &player.step_up_stance_lean_angle, 0.f,  3.14f);
             ImGui::SliderFloat("Step up clearance",         &player.step_up_clearance,         0.f, 10.f);
             ImGui::SliderFloat("Step up max thigh angle",   &player.step_up_max_thigh_angle,   0.f,  2.7f);
         }

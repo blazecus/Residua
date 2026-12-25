@@ -1,4 +1,5 @@
 #include "physics_engine.h"
+#include "box2d/box2d_backend.h"
 #include <glm/gtx/rotate_vector.hpp>
 #include <algorithm>
 #include <cmath>
@@ -118,8 +119,7 @@ void PhysicsEngine::apply_force(uint32_t id, glm::vec2 force)
 void PhysicsEngine::apply_force_at(uint32_t id, glm::vec2 force, glm::vec2 world_point)
 {
     RigidBody& rb  = world.bodies[id];
-    glm::vec2  com = glm::vec2(rb.position) + glm::rotate(rb.com_local, rb.position.z);
-    glm::vec2  r   = world_point - com;
+    glm::vec2  r   = world_point - glm::vec2(rb.position);   // position is the center of mass
     rb.ext_force  += force;
     rb.ext_torque += r.x * force.y - r.y * force.x;
 }
@@ -139,8 +139,7 @@ void PhysicsEngine::apply_impulse(uint32_t id, glm::vec2 impulse)
 void PhysicsEngine::apply_impulse_at(uint32_t id, glm::vec2 impulse, glm::vec2 world_point)
 {
     RigidBody& rb  = world.bodies[id];
-    glm::vec2  com = glm::vec2(rb.position) + glm::rotate(rb.com_local, rb.position.z);
-    glm::vec2  r   = world_point - com;
+    glm::vec2  r   = world_point - glm::vec2(rb.position);   // position is the center of mass
     rb.velocity.x += impulse.x * rb.inv_mass;
     rb.velocity.y += impulse.y * rb.inv_mass;
     rb.velocity.z += (r.x * impulse.y - r.y * impulse.x) * rb.inv_inertia;
@@ -257,12 +256,12 @@ float PhysicsEngine::joint_angular_mass(JointId id) const
 std::optional<RaycastHit> PhysicsEngine::raycast(glm::vec2 origin, glm::vec2 dir,
                                                    float max_dist, uint32_t mask) const
 {
-    std::vector<int> candidates;
-    lbvh_query_ray(world.lbvh, origin, dir, max_dist, candidates);
+    glm::vec2 end = origin + dir * max_dist;
+    std::vector<uint32_t> candidates;
+    box2d->bodies_in_box(world, glm::min(origin, end), glm::max(origin, end), candidates);
 
     std::optional<RaycastHit> best;
-    for (int box_idx : candidates) {
-        uint32_t i = world.lbvh_index_map[box_idx];
+    for (uint32_t i : candidates) {
         if (!(world.bodies[i].collision_layer & mask)) continue;
 
         auto verts = world_verts(world.bodies[i]);
@@ -272,27 +271,6 @@ std::optional<RaycastHit> PhysicsEngine::raycast(glm::vec2 origin, glm::vec2 dir
                 best = RaycastHit{ i, origin + dir * t, n, t };
     }
     return best;
-}
-
-std::vector<RaycastHit> PhysicsEngine::raycast_all(glm::vec2 origin, glm::vec2 dir,
-                                                    float max_dist, uint32_t mask) const
-{
-    std::vector<int> candidates;
-    lbvh_query_ray(world.lbvh, origin, dir, max_dist, candidates);
-
-    std::vector<RaycastHit> hits;
-    for (int box_idx : candidates) {
-        uint32_t i = world.lbvh_index_map[box_idx];
-        if (!(world.bodies[i].collision_layer & mask)) continue;
-
-        auto verts = world_verts(world.bodies[i]);
-        float t; glm::vec2 n;
-        if (ray_vs_polygon(origin, dir, verts, max_dist, t, n))
-            hits.push_back({ i, origin + dir * t, n, t });
-    }
-    std::sort(hits.begin(), hits.end(),
-              [](const RaycastHit& a, const RaycastHit& b) { return a.distance < b.distance; });
-    return hits;
 }
 
 void PhysicsEngine::destroy_pixels_in_radius(glm::vec2 world_pos, float radius)

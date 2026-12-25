@@ -3,6 +3,7 @@
 #include <src/physics/physics_engine.h>
 #include <src/physics/body_image.h>
 #include <src/game/player/player_character.h>
+#include <src/game/player/ragdoll_controller.h>
 #include <src/game/input_manager.h>
 #include <string>
 
@@ -35,7 +36,11 @@ struct SceneManager {
     float     world_w       { 1e9f };
     float     world_h       { 1e9f };
 
-    PlayerCharacter player;
+    PlayerCharacter   player;
+    RagdollController ragdoll;
+    bool              use_ragdoll { true };  
+
+    void set_use_ragdoll(bool ragdoll_on);
 
     void init(PhysicsEngine* phys, ResiduaEngine* eng,
               const LoadedBodyImage* ball, const LoadedBodyImage* cs,

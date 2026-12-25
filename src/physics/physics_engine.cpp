@@ -82,7 +82,6 @@ void PhysicsEngine::grow_buffers(ResiduaEngine* engine,
     w.write_buffer(1, new_pixel_buf.buffer,     new_cap_pixels * sizeof(glm::vec4),        0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
     w.write_image (2, output_screen.imageView,  VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL,     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
     w.write_buffer(3, new_active_buf.buffer,    new_cap_bodies * sizeof(uint32_t),         0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-    w.write_buffer(4, sdf_data_buf.buffer,      cap_sdf_floats * sizeof(float),            0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
     w.write_image (5, velocity_image.imageView, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL,     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
     w.update_set(engine->_device, draw_desc);
 
@@ -98,36 +97,6 @@ void PhysicsEngine::grow_buffers(ResiduaEngine* engine,
     pixel_colors_buf   = new_pixel_buf;
     cap_bodies         = new_cap_bodies;
     cap_pixels         = new_cap_pixels;
-}
-
-void PhysicsEngine::grow_sdf_buffer(ResiduaEngine* engine, uint32_t needed_floats)
-{
-    uint32_t new_cap = std::max(cap_sdf_floats, 1u << 20); // start at 4MB
-    while (new_cap < needed_floats) new_cap *= 2;
-    if (new_cap == cap_sdf_floats) return;
-
-    vkDeviceWaitIdle(engine->_device);
-
-    AllocatedBuffer new_buf = engine->create_buffer(
-        new_cap * sizeof(float),
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
-
-    if (next_sdf_float > 0)
-        std::memcpy(new_buf.info.pMappedData,
-                    sdf_data_buf.info.pMappedData,
-                    next_sdf_float * sizeof(float));
-
-    if (cap_sdf_floats > 0)
-        vmaDestroyBuffer(engine->_allocator, sdf_data_buf.buffer, sdf_data_buf.allocation);
-
-    sdf_data_buf   = new_buf;
-    cap_sdf_floats = new_cap;
-
-    if (draw_desc != VK_NULL_HANDLE) {
-        DescriptorWriter w;
-        w.write_buffer(4, sdf_data_buf.buffer, cap_sdf_floats * sizeof(float), 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-        w.update_set(engine->_device, draw_desc);
-    }
 }
 
 void PhysicsEngine::init(ResiduaEngine* engine)
@@ -161,8 +130,6 @@ void PhysicsEngine::init(ResiduaEngine* engine)
     };
     desc_allocator.init_pool(device, 8, pool_ratios);
 
-    grow_sdf_buffer(engine, 1u << 20);
-
     // ── Draw pipeline ─────────────────────────────────────────────────────────
     {
         auto& pl = draw_pl;
@@ -171,7 +138,6 @@ void PhysicsEngine::init(ResiduaEngine* engine)
         b.add_binding(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); // pixel_colors_buf
         b.add_binding(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);  // output_screen
         b.add_binding(3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); // active_indices_buf
-        b.add_binding(4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); // sdf_data_buf
         b.add_binding(5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);  // velocity_image
         pl.desc_layout = b.build(device, VK_SHADER_STAGE_COMPUTE_BIT);
 
@@ -239,23 +205,18 @@ uint32_t PhysicsEngine::add_body(ResiduaEngine* engine, RigidBody body)
     const uint32_t h = body.sprite.height;
     const uint32_t n = w * h;
 
+    uint32_t slot = world.add_body(body);
+    grow_buffers(engine, (uint32_t)world.bodies.size(), next_pixel + 2 * n);
+
     const uint32_t pixel_offset         = next_pixel;
     next_pixel += n;
     const uint32_t flipped_pixel_offset = next_pixel;
     next_pixel += n;
 
-    const uint32_t sdf_size   = body.sdf_w * body.sdf_h;
-    const uint32_t sdf_offset = next_sdf_float;
-
-    uint32_t slot = world.add_body(body);
-    grow_buffers(engine, (uint32_t)world.bodies.size(), next_pixel);
-    grow_sdf_buffer(engine, next_sdf_float + sdf_size);
-    next_sdf_float += sdf_size;
-
     if (slot >= (uint32_t)body_draw_info.size())
         body_draw_info.resize(slot + 1);
 
-    body_draw_info[slot] = { pixel_offset, flipped_pixel_offset, w, h, sdf_offset };
+    body_draw_info[slot] = { pixel_offset, flipped_pixel_offset, w, h };
 
     auto* px_dst = static_cast<glm::vec4*>(pixel_colors_buf.info.pMappedData);
     std::memcpy(px_dst + pixel_offset, body.sprite.pixels.data(), n * sizeof(glm::vec4));
@@ -263,9 +224,6 @@ uint32_t PhysicsEngine::add_body(ResiduaEngine* engine, RigidBody body)
     // Upload pre-flipped copy for horizontal mirror rendering
     LoadedBodyImage flipped = flip_horizontal(body.sprite);
     std::memcpy(px_dst + flipped_pixel_offset, flipped.pixels.data(), n * sizeof(glm::vec4));
-
-    auto* sdf_dst = static_cast<float*>(sdf_data_buf.info.pMappedData);
-    std::memcpy(sdf_dst + sdf_offset, body.sdf.data(), sdf_size * sizeof(float));
 
     return slot;
 }
@@ -280,18 +238,11 @@ void PhysicsEngine::mirror_body_x(uint32_t idx)
     rb.sprite = flip_horizontal(rb.sprite);
     std::swap(bdi.pixel_index, bdi.flipped_pixel_index);
 
-    rb.com_local.x   = -rb.com_local.x;
-    rb.thickest_px.x = (float)rb.sprite.width - rb.thickest_px.x;
+    rb.com_local.x = -rb.com_local.x;
 
     // Collision polygon: mirror, then reverse to keep the original winding
     for (glm::vec2& v : rb.shape) v.x = -v.x;
     std::reverse(rb.shape.begin(), rb.shape.end());
-
-    // SDF: texel i stores the distance at i + 0.5, so reversing each row is an exact mirror
-    for (uint32_t y = 0; y < rb.sdf_h; y++)
-        std::reverse(rb.sdf.begin() + y * rb.sdf_w, rb.sdf.begin() + (y + 1) * rb.sdf_w);
-    auto* sdf_dst = static_cast<float*>(sdf_data_buf.info.pMappedData);
-    std::memcpy(sdf_dst + bdi.sdf_offset, rb.sdf.data(), rb.sdf.size() * sizeof(float));
 }
 
 uint32_t PhysicsEngine::add_static_rect(ResiduaEngine* engine, glm::vec2 center, float w, float h)
@@ -303,29 +254,21 @@ uint32_t PhysicsEngine::add_static_rect(ResiduaEngine* engine, glm::vec2 center,
     const uint32_t ih = body.sprite.height;
     const uint32_t n  = iw * ih;
 
+    grow_buffers(engine, (uint32_t)world.bodies.size(), next_pixel + 2 * n);
+
     const uint32_t pixel_offset         = next_pixel;
     next_pixel += n;
     const uint32_t flipped_pixel_offset = next_pixel;
     next_pixel += n;
 
-    const uint32_t sdf_size   = body.sdf_w * body.sdf_h;
-    const uint32_t sdf_offset = next_sdf_float;
-
-    grow_buffers(engine, (uint32_t)world.bodies.size(), next_pixel);
-    grow_sdf_buffer(engine, next_sdf_float + sdf_size);
-    next_sdf_float += sdf_size;
-
     if (slot >= (uint32_t)body_draw_info.size())
         body_draw_info.resize(slot + 1);
 
-    body_draw_info[slot] = { pixel_offset, flipped_pixel_offset, iw, ih, sdf_offset };
+    body_draw_info[slot] = { pixel_offset, flipped_pixel_offset, iw, ih };
 
     auto* px_dst = static_cast<glm::vec4*>(pixel_colors_buf.info.pMappedData);
     std::memcpy(px_dst + pixel_offset,         body.sprite.pixels.data(), n * sizeof(glm::vec4));
     std::memcpy(px_dst + flipped_pixel_offset, body.sprite.pixels.data(), n * sizeof(glm::vec4));
-
-    auto* sdf_dst = static_cast<float*>(sdf_data_buf.info.pMappedData);
-    std::memcpy(sdf_dst + sdf_offset, body.sdf.data(), sdf_size * sizeof(float));
 
     return slot;
 }
@@ -346,8 +289,7 @@ void PhysicsEngine::clear()
 {
     world.clear();
 
-    next_pixel     = 0;
-    next_sdf_float = 0;
+    next_pixel = 0;
     body_draw_info.clear();
 
     box2d->reset();
@@ -451,14 +393,10 @@ void PhysicsEngine::upload_draw_data()
     for (uint32_t i = 0; i < (uint32_t)world.bodies.size(); i++) {
         if (!world.active[i]) continue;
         if (i >= (uint32_t)body_draw_info.size()) continue;
-        const BodyGPUInfo& bdi      = body_draw_info[i];
-        const RigidBody&   rb_check = world.bodies[i];
-        bool has_sprite      = bdi.body_w > 0 && bdi.body_h > 0;
-        bool is_sdf_only     = !has_sprite && rb_check.inv_mass == 0.f && rb_check.sdf_w > 0;
-        bool force_sdf_only  = !rb_check.visible && rb_check.sdf_w > 0;
-        if (!has_sprite && !is_sdf_only && !force_sdf_only) continue;
+        const BodyGPUInfo& bdi = body_draw_info[i];
+        if (bdi.body_w == 0 || bdi.body_h == 0) continue;
 
-        uint32_t layer = std::min(rb_check.draw_layer, MAX_DRAW_LAYERS - 1u);
+        uint32_t layer = std::min(world.bodies[i].draw_layer, MAX_DRAW_LAYERS - 1u);
         layer_counts[layer]++;
     }
 
@@ -473,11 +411,7 @@ void PhysicsEngine::upload_draw_data()
         if (i >= (uint32_t)body_draw_info.size()) continue;
         const BodyGPUInfo& bdi = body_draw_info[i];
         const RigidBody&   rb  = world.bodies[i];
-        bool has_sprite  = bdi.body_w > 0 && bdi.body_h > 0;
-        bool is_sdf_only = !has_sprite && rb.inv_mass == 0.f && rb.sdf_w > 0;
-        // Invisible bodies with an SDF still need to write to vel_image for particle collision.
-        bool force_sdf_only = !rb.visible && rb.sdf_w > 0;
-        if (!has_sprite && !is_sdf_only && !force_sdf_only) continue;
+        if (bdi.body_w == 0 || bdi.body_h == 0) continue;
 
         RigidBodyDrawGPU draw{};
         draw.position         = glm::vec2(rb.position) - camera_offset;
@@ -486,18 +420,12 @@ void PhysicsEngine::upload_draw_data()
         draw.velocity         = glm::vec2(rb.velocity);
         draw.angular_velocity = rb.velocity.z;
         draw.I_com            = rb.inertia;
-        draw.sdf_offset       = bdi.sdf_offset;
         draw.com_local        = rb.flip_h ? glm::vec2(-rb.com_local.x, rb.com_local.y) : rb.com_local;
         draw.flip_h           = rb.flip_h ? 1u : 0u;
-        if (is_sdf_only || force_sdf_only) {
-            draw.pixel_index = 0xFFFFFFFFu;
-            draw.body_w      = rb.sdf_w / 2u;
-            draw.body_h      = rb.sdf_h / 2u;
-        } else {
-            draw.pixel_index = rb.flip_h ? bdi.flipped_pixel_index : bdi.pixel_index;
-            draw.body_w      = bdi.body_w;
-            draw.body_h      = bdi.body_h;
-        }
+        draw.write_color      = rb.visible ? 1u : 0u;
+        draw.pixel_index      = rb.flip_h ? bdi.flipped_pixel_index : bdi.pixel_index;
+        draw.body_w           = bdi.body_w;
+        draw.body_h           = bdi.body_h;
         rb_ptr[i] = draw;
 
         uint32_t layer = std::min(rb.draw_layer, MAX_DRAW_LAYERS - 1u);
@@ -553,11 +481,5 @@ void PhysicsEngine::step_physics(float dt)
     ZoneScoped;
     world.last_dt = dt;
     apply_body_forces(dt);
-    { ZoneScopedN("Prepare queries"); world.prepare_queries(); }   // LBVH for raycasts
     box2d->step(world, dt);
-    world.stats.gpu_sdf_floats = next_sdf_float;
-}
-
-PhysicsStats PhysicsEngine::get_stats(){
-    return world.stats;
 }

@@ -1,6 +1,5 @@
 #include "manifold.h"
 #include "../physics_world.h"
-#include "../collision.h"
 #include <glm/gtx/rotate_vector.hpp>
 #include <cmath>
 #include <limits>

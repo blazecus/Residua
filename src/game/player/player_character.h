@@ -115,18 +115,17 @@ struct PlayerCharacter {
     bool  walking             { false };
     bool  jump                { false };
     float max_leg_angle_speed { 13.0f };
-    float walk_leg_angle_speed {  5.0f };  
+    float walk_leg_angle_speed { 15.0f };  
 
     float step_period         { 0.6f };
     float backward_step_period { 0.4f };   
     float backward_run_step_period     { 0.25f };  
-    float backward_run_leg_angle_speed { 7.5f };  
+    float backward_run_leg_angle_speed { 15.f };  
 
     // ── Gait cycle tuning ──────
     float feet_gap                  { 5.0f };  
     float swing_search_offset_x     { 5.f };
     float swing_search_back         { 3.f };   
-    float stance_lean_angle         { 1.1f };  
     float recovery_bend_angle       { 1.0f };
     float swing_thigh_forward_angle { 1.0f };
 
@@ -136,7 +135,6 @@ struct PlayerCharacter {
     float step_up_calf_angle        { 0.8f };   
     float step_up_tuck_end          { 0.2f };   
     float step_up_extend_start      { 0.6f };  
-    float step_up_stance_lean_angle { 0.4f };  
     float step_up_clearance         { 3.f };   
     float step_up_max_thigh_angle   { 2.0f };   
     float step_down_tuck_calf_angle { 1.9f };   
@@ -149,10 +147,13 @@ struct PlayerCharacter {
     float settle_step_lift          { 0.75f }; 
     float settle_max_thigh_angle    { 0.5f };  
     float settle_step_time          { 0.3f }; 
-    float trailing_kick_angle       { 1.0f };
-    float backward_knee_bend        { 0.3f };  
-    float backward_stance_lean_angle{ 0.8f };  
-    float backward_search_offset_x  { 8.f };   
+    // Walking: the stance hip is driven along a steady path and the leg is solved from it
+    float walk_stride               { 14.f };   // hip travel per forward step (speed = stride / step period)
+    float backward_stride           { 12.f };   // hip travel per backward step
+    float walk_hip_height           { 14.f };   // hip above the stance ankle at foot contact
+    float backward_hip_height       { 13.f };   // lower hip -> bent knees when backing up
+    float walk_hip_bob              { 1.f };    // extra hip rise at mid-stance
+    float step_land_window          { 0.8f };   // fraction of a step before which a touchdown doesn't end it
     float backward_swing_knee_bend  { 2.5f };  
     float backward_swing_lift_angle { 0.4f };  
     float run_speed_target          { 150.f };
@@ -298,7 +299,15 @@ private:
     bool grounded_r { false };
 
     float gait_timer   { 0.f };
+    float gait_elapsed { 0.f };  
     bool  stance_left  { true };
+    float stance_hip_x  { 0.f };  
+    float stance_hip_y0 { 0.f }; 
+
+    static constexpr size_t STEP_HISTORY = 8;
+    std::array<float, STEP_HISTORY> step_history_time   {};
+    std::array<float, STEP_HISTORY> step_history_length {};
+    uint32_t                        step_history_count  { 0 };
 
     LegPose stance_phase_start {};
     LegPose swing_phase_start  {};
@@ -408,14 +417,13 @@ private:
     float   standing_spot_x(bool left) const;
     LegPose standing_leg_pose(bool left);
     void    begin_standing();
-    LegPose walking_stance_pose(float t) const;
+    LegPose walking_stance_pose(float t, float dt, float travel, float stride, float period, float hip_height);
     LegPose walking_swing_pose(bool swing_left, float t);
     LegPose climb_stance_pose(float t) const;
     LegPose climb_swing_pose(bool swing_left, float t);
     void    measure_climb_ahead();
     bool    at_step_boundary() const;
     LegPose backward_bent_pose(float thigh, float knee_bend) const;
-    LegPose backward_stance_pose(float t) const;
     LegPose backward_swing_pose(bool swing_left, float t);
     LegPose crouch_pose() const;
     LegPose air_pose(bool left) const;

@@ -160,10 +160,26 @@ void Box2DBackend::step(PhysicsWorld& world, float dt)
     { ZoneScopedN("b2World_Step"); b2World_Step(world_id, dt, substeps); }
     { ZoneScopedN("Read back");    read_back(world, dt); }
 
-    world.stats.solver_ms     = b2World_GetProfile(world_id).step;
-    world.stats.broadphase_ms = 0.f;
-    world.stats.warmstart_ms  = 0.f;
-    world.stats.predict_ms    = 0.f;
+    world.stats.step_ms = b2World_GetProfile(world_id).step;
+}
+
+void Box2DBackend::bodies_in_box(const PhysicsWorld& world, glm::vec2 min, glm::vec2 max,
+                                 std::vector<uint32_t>& out) const
+{
+    out.clear();
+    b2QueryFilter filter = b2DefaultQueryFilter();
+    filter.categoryBits  = ~0ull;   
+    filter.maskBits      = ~0ull;
+    auto collect = [](b2ShapeId shape, void* context) {
+        void* slot = b2Body_GetUserData(b2Shape_GetBody(shape));
+        static_cast<std::vector<uint32_t>*>(context)->push_back((uint32_t)reinterpret_cast<uintptr_t>(slot));
+        return true;
+    };
+    b2World_OverlapAABB(world_id, b2Pos_zero, { { min.x, min.y }, { max.x, max.y } }, filter, collect, &out);
+
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    std::erase_if(out, [&](uint32_t i) { return i >= world.bodies.size() || !world.active[i]; });
 }
 
 void Box2DBackend::destroy_body(BodyEntry& e)
@@ -207,12 +223,14 @@ void Box2DBackend::build_shapes(BodyEntry& e, const RigidBody& rb)
 void Box2DBackend::sync_bodies(PhysicsWorld& world)
 {
     if (bodies.size() < world.bodies.size()) bodies.resize(world.bodies.size());
+    world.stats.num_bodies = 0;
 
     for (uint32_t i = 0; i < (uint32_t)bodies.size(); i++) {
         BodyEntry& e     = bodies[i];
         bool       alive = i < world.bodies.size() && world.active[i];
         if (!B2_IS_NULL(e.id) && (!alive || e.generation != world.generation[i])) destroy_body(e);
         if (!alive) continue;
+        world.stats.num_bodies++;
 
         const RigidBody& rb = world.bodies[i];
 
@@ -305,7 +323,10 @@ void Box2DBackend::sync_joints(PhysicsWorld& world)
                      e.def.type == def.type && e.def.body_a == def.body_a && e.def.body_b == def.body_b;
         if (keep && !def.world_anchored())
             keep = e.def.anchor_a == def.anchor_a && e.def.anchor_b == def.anchor_b &&
-                   (def.type != JointType::Weld || e.def.target_angle == def.target_angle);
+                   (def.type != JointType::Weld || e.def.target_angle == def.target_angle) &&
+                   e.def.enable_limit == def.enable_limit &&
+                   e.def.limit_min == def.limit_min && e.def.limit_max == def.limit_max &&
+                   e.def.limit_center == def.limit_center;
 
         if (!keep) {
             if (valid) b2DestroyJoint(e.id);
@@ -321,7 +342,7 @@ void Box2DBackend::sync_joints(PhysicsWorld& world)
         e.def = def;
         count++;
     }
-    world.stats.num_forces = count;
+    world.stats.num_joints = count;
 }
 
 void Box2DBackend::create_joint(JointEntry& e, const JointDef& def)
@@ -334,8 +355,13 @@ void Box2DBackend::create_joint(JointEntry& e, const JointDef& def)
         b2RevoluteJointDef d = b2DefaultRevoluteJointDef();
         d.base.bodyIdA     = a;
         d.base.bodyIdB     = b;
-        d.base.localFrameA = make_frame(def.anchor_a);
+        d.base.localFrameA = make_frame(def.anchor_a, -def.limit_center);
         d.base.localFrameB = make_frame(def.anchor_b);
+        if (def.enable_limit) {
+            d.enableLimit = true;
+            d.lowerAngle  = std::max(-def.limit_max, -0.99f * B2_PI);
+            d.upperAngle  = std::min(-def.limit_min,  0.99f * B2_PI);
+        }
         e.id = b2CreateRevoluteJoint(world_id, &d);
         break;
     }
@@ -356,6 +382,15 @@ void Box2DBackend::create_joint(JointEntry& e, const JointDef& def)
         d.base.bodyIdB     = b;
         d.base.localFrameA = make_frame(def.target, def.target_angle);
         d.base.localFrameB = make_frame(def.type == JointType::Target ? def.anchor_a : glm::vec2(0.f));
+        e.id = b2CreateMotorJoint(world_id, &d);
+        break;
+    }
+    case JointType::Muscle: {
+        b2MotorJointDef d = b2DefaultMotorJointDef();
+        d.base.bodyIdA     = a;
+        d.base.bodyIdB     = b;
+        d.base.localFrameA = make_frame(def.anchor_a, -def.target_angle);
+        d.base.localFrameB = make_frame(def.anchor_b);
         e.id = b2CreateMotorJoint(world_id, &d);
         break;
     }
@@ -391,7 +426,7 @@ void Box2DBackend::update_joint(JointEntry& e, const JointDef& def)
 
     switch (def.type) {
     case JointType::Revolute: {
-        float target = -def.target_angle;
+        float target = def.limit_center - def.target_angle;
         b2RevoluteJoint_SetTargetAngle(e.id, target);
         b2RevoluteJoint_EnableSpring(e.id, hertz > 0.f && !def.servo);
         b2RevoluteJoint_EnableMotor(e.id, def.servo);
@@ -421,6 +456,15 @@ void Box2DBackend::update_joint(JointEntry& e, const JointDef& def)
         b2MotorJoint_SetAngularDampingRatio(e.id, def.damping_ratio);
         b2MotorJoint_SetMaxSpringTorque(e.id, hertz > 0.f ? max_force : 0.f);
         break;
+    case JointType::Muscle: {
+        if (def.target_angle != e.def.target_angle)
+            b2Joint_SetLocalFrameA(e.id, make_frame(def.anchor_a, -def.target_angle));
+        float muscle_hertz = std::min(def.hertz, joint_hertz);
+        b2MotorJoint_SetAngularHertz(e.id, muscle_hertz);
+        b2MotorJoint_SetAngularDampingRatio(e.id, def.damping_ratio);
+        b2MotorJoint_SetMaxSpringTorque(e.id, muscle_hertz > 0.f ? max_force : 0.f);
+        break;
+    }
     case JointType::Target:
         if (def.target != e.def.target)     b2Joint_SetLocalFrameA(e.id, make_frame(def.target));
         if (def.anchor_a != e.def.anchor_a) b2Joint_SetLocalFrameB(e.id, make_frame(def.anchor_a));

@@ -21,6 +21,8 @@ public:
     void step(PhysicsWorld& world, float dt) override;
     void reset() override;
 
+    void bodies_in_box(const PhysicsWorld& world, glm::vec2 min, glm::vec2 max, std::vector<uint32_t>& out) const;
+
 private:
     struct BodyEntry {
         b2BodyId   id         { b2_nullBodyId };

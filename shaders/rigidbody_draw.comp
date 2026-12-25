@@ -5,7 +5,7 @@
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 struct RigidBodyDraw {
-    vec2  position;          // world-space COM position (pixels)
+    vec2  position;        
     float rotation;
     float total_mass;
     vec2  velocity;
@@ -14,8 +14,8 @@ struct RigidBodyDraw {
     uint  pixel_index;
     uint  body_w;
     uint  body_h;
-    uint  sdf_offset;
-    vec2  com_local;         // COM offset from image center (pixel units)
+    uint  write_color;       
+    vec2  com_local;        
     uint  flip_h;
     uint  _pad;
 };
@@ -34,10 +34,6 @@ layout(set = 0, binding = 3) readonly buffer ActiveIndicesBuffer {
     uint active_indices[];
 };
 
-layout(std430, set = 0, binding = 4) readonly buffer SDFBuffer {
-    float sdf_data[];
-};
-
 // velocity_image: .rg = body velocity at this world pixel, .a = 1 (solid)
 layout(rgba16f, set = 0, binding = 5) uniform image2D vel_image;
 
@@ -45,12 +41,6 @@ layout(push_constant) uniform PushConstants {
     uint body_count;
     uint index_offset;
 };
-
-// Average of the 2x2 texels whose top-left is (x, y)
-float sdf_at_pixel_center(uint offset, uint w, uint x, uint y) {
-    uint i = offset + y * w + x;
-    return 0.25 * (sdf_data[i] + sdf_data[i + 1u] + sdf_data[i + w] + sdf_data[i + w + 1u]);
-}
 
 void main() {
     if (gl_WorkGroupID.x >= body_count) return;
@@ -81,37 +71,18 @@ void main() {
         if (out_coord.x < 0 || out_coord.y < 0 ||
             out_coord.x >= image_size.x || out_coord.y >= image_size.y) continue;
 
-        const uint SDF_SCALE = 2;
-        uint sdf_w = body.body_w * SDF_SCALE;
-        // The sprite pixel's center falls between the middle SDF texels of its block;
-        // averaging those gives the distance at the center (symmetric under mirroring)
-        uint sdf_y = ly * SDF_SCALE + SDF_SCALE / 2u - 1u;
-
         vec2 r = world_pos - body.position;
         vec2 rb_vel = body.velocity + vec2(-body.angular_velocity * r.y,
                                             body.angular_velocity * r.x);
 
-        if (body.pixel_index != 0xFFFFFFFFu) {
-            // Sprite body: alpha gate, SDF coloring, write both images.
-            vec4 color = pixel_colors[body.pixel_index + i];
-            if (color.a <= 0.0) continue;
+        vec4 color = pixel_colors[body.pixel_index + i];
+        if (color.a <= 0.0) continue;
 
-            uint sdf_lx = (body.flip_h != 0u) ? (body.body_w - 1u - lx) : lx;
-            float sdf_val = sdf_at_pixel_center(body.sdf_offset, sdf_w, sdf_lx * SDF_SCALE + SDF_SCALE / 2u - 1u, sdf_y);
-            float t = clamp(-sdf_val / 5.0, 0.0, 1.0);
-            color.rgb = mix(vec3(1.0), vec3(0.1, 0.4, 1.0), t);
-
+        if (body.write_color != 0u) {
             if (dot(local_pos, local_pos) < 2.0)
-                color.rgb = vec3(1.0, 0.1, 0.1);
-
+                color.rgb = vec3(1.0, 0.1, 0.1);  
             imageStore(output_image, out_coord, color);
-            imageStore(vel_image,    out_coord, vec4(rb_vel, sdf_val, 1.0));
-        } else {
-            // Static/SDF-only body: use SDF sign to find solid pixels,
-            // write only vel_image (body stays invisible on screen).
-            float sdf_val = sdf_at_pixel_center(body.sdf_offset, sdf_w, lx * SDF_SCALE + SDF_SCALE / 2u - 1u, sdf_y);
-            if (sdf_val > 0.0) continue;
-            imageStore(vel_image, out_coord, vec4(rb_vel, sdf_val, 1.0));
         }
+        imageStore(vel_image, out_coord, vec4(rb_vel, 0.0, 1.0));
     }
 }

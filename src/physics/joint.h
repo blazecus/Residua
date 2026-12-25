@@ -10,6 +10,7 @@ enum class JointType : uint8_t {
     AngleSpring, 
     Target,      
     Distance,    
+    Muscle,      
 };
 
 struct JointDef {
@@ -28,6 +29,11 @@ struct JointDef {
     float max_force     { std::numeric_limits<float>::infinity() };  
     bool angular_reaction { true };
     bool servo { false };
+
+    bool  enable_limit { false };
+    float limit_min    { 0.f };
+    float limit_max    { 0.f };
+    float limit_center { 0.f };  
 
     bool world_anchored() const { return type == JointType::AngleSpring || type == JointType::Target; }
 };

@@ -57,9 +57,6 @@ constexpr unsigned int FRAME_OVERLAP = 2;
 
 struct EngineStats {
     float frametime;
-    int triangle_count;
-    int drawcall_count;
-    float mesh_draw_time;
 };
 
 class ResiduaEngine {
@@ -122,7 +119,6 @@ public:
     void draw_imgui(VkCommandBuffer cmd, VkImageView targetImageView);
 
     FrameData& get_current_frame();
-    FrameData& get_last_frame();
 
     AllocatedBuffer create_buffer(size_t allocSize, VkBufferUsageFlags usage, VmaMemoryUsage memoryUsage);
 

@@ -345,11 +345,6 @@ FrameData& ResiduaEngine::get_current_frame()
     return _frames[_frameNumber % FRAME_OVERLAP];
 }
 
-FrameData& ResiduaEngine::get_last_frame()
-{
-    return _frames[(_frameNumber - 1) % FRAME_OVERLAP];
-}
-
 void ResiduaEngine::immediate_submit(std::function<void(VkCommandBuffer cmd)>&& function)
 {
     VK_CHECK(vkResetFences(_device, 1, &_immFence));

@@ -1,19 +1,14 @@
 #pragma once
 
 #include "../physics/body_image.h"
-#include "../physics/lbvh.h"
 #include "../physics/shape_gen.h"
-#include <string>
+#include <glm/glm.hpp>
+#include <cstdint>
+#include <vector>
 
 struct RigidBody {
     LoadedBodyImage sprite;
     std::vector<glm::vec2> shape;
-    std::vector<float>     sdf;
-    uint32_t sdf_w{0}, sdf_h{0};
-    AABB unrotated_AABB;
-
-    // Body-pixel-space position of the deepest interior point
-    glm::vec2 thickest_px{0.f};
 
     glm::vec3 position{0.f};
     glm::vec3 velocity{0.f};
@@ -43,11 +38,6 @@ struct RigidBody {
     std::vector<uint32_t> joint_connected;
 
     void generate_shape();
-    void generate_sdf();
 
     void compute_mass_properties(float density = 1.f);
-
-    void load_body(std::string& path);
-
-    AABB generate_AABB();
 };

@@ -93,7 +93,7 @@ void ParticleSim::init(ResiduaEngine* engine, VkImageView output_view)
         b.add_binding(2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); // grid_dst
         pl.desc_layout = b.build(device, VK_SHADER_STAGE_COMPUTE_BIT);
 
-        // Set=1 layout: vel_image for SDF particle push-out (filled in setup_collision_image)
+        // Set=1 layout: vel_image (filled in setup_collision_image)
         {
             DescriptorLayoutBuilder bv;
             bv.add_binding(0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
@@ -216,7 +216,7 @@ void ParticleSim::setup_collision_image(VkImageView vel_image_view)
         w.update_set(device, bc_desc[d]);
     }
 
-    // G2P2G set=1: vel_image for particle-level SDF push-out
+    // G2P2G set=1: vel_image
     g2p2g_vel_desc = desc_alloc.allocate(device, g2p2g_vel_layout);
     {
         DescriptorWriter wv;

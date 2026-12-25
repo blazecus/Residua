@@ -107,7 +107,6 @@ uint32_t PlayerCharacter::spawn_limb(ResiduaEngine& re,
     rb.sprite = img;
     rb.compute_mass_properties(density > 0.f ? density : 1.f);
     rb.generate_shape();
-    rb.generate_sdf();
     rb.position        = glm::vec3(world_pos, 0.f);
     rb.collision_layer = PLAYER_LAYER;
     rb.collision_mask  = PLAYER_MASK;
@@ -167,7 +166,6 @@ void PlayerCharacter::spawn(PhysicsEngine& physics, ResiduaEngine& re, glm::vec2
             else
                 rb.compute_mass_properties();
             rb.generate_shape();
-            rb.generate_sdf();
             rb.position        = glm::vec3(spawn_pos, 0.f);
             rb.collision_layer = PLAYER_LAYER;
             rb.collision_mask  = PLAYER_MASK;
@@ -537,7 +535,7 @@ void PlayerCharacter::set_facing(float dir)
         if (rb.inv_mass > 0.f)
             rb.velocity.x = 2.f * vel_x - rb.velocity.x;
         rb.velocity.z = -rb.velocity.z;
-        pe->mirror_body_x(id);   // sprite, COM, collision polygon and SDF
+        pe->mirror_body_x(id);   // sprite, COM and collision polygon
         // Swap near/far render layers: the side facing the camera changes
         if      (rb.draw_layer == 1) rb.draw_layer = 3;
         else if (rb.draw_layer == 3) rb.draw_layer = 1;
@@ -571,6 +569,7 @@ void PlayerCharacter::set_facing(float dir)
     step_target_angle_l = -step_target_angle_l;
     step_target_angle_r = -step_target_angle_r;
     standing_center_x = 2.f * cx - standing_center_x;
+    stance_hip_x      = 2.f * cx - stance_hip_x;
     step_target_body_l = step_target_body_r = INVALID;
     settle_active      = false;
 
@@ -923,20 +922,35 @@ LegPose PlayerCharacter::reach_step_target(glm::vec2 hip, bool left)
     return solve_leg_ik(hip, step_target(left) + glm::vec2(0.f, ANKLE_RAISE), facing_dir);
 }
 
-LegPose PlayerCharacter::walking_stance_pose(float t) const
+static float smooth01(float u)
 {
-    float   stance_end = facing_dir * glm::mix(stance_lean_angle, step_up_stance_lean_angle, step_up_blend);
-    LegPose pose { glm::mix(stance_phase_start.thigh, stance_end, t), 0.f };
+    u = std::clamp(u, 0.f, 1.f);
+    return u * u * (3.f - 2.f * u);
+}
 
-    if (t < 2.f/3.f) {
-        pose.lower = glm::mix(stance_phase_start.lower, stance_end, t);
-    } else {
-        float lower_at_two_thirds = glm::mix(stance_phase_start.lower, stance_end, 2.f/3.f);
-        float kick_end            = stance_end + facing_dir * trailing_kick_angle;
-        float t3                  = (t - 2.f/3.f) / (1.f/3.f);
-        pose.lower = glm::mix(lower_at_two_thirds, kick_end, t3);
-    }
-    return pose;
+LegPose PlayerCharacter::walking_stance_pose(float t, float dt, float travel, float stride,
+                                             float period, float hip_height)
+{
+    constexpr float TWO_PI = 6.2831853f;
+    glm::vec2 ankle = ankle_position(stance_left);
+    float     reach = (THIGH_LEN + LOWER_LEN) * 0.98f;
+
+    float limit     = std::sqrt(std::max(reach * reach - hip_height * hip_height, 0.f));
+    float along     = (stance_hip_x - ankle.x) * travel;   // how far the hip goal has passed the foot
+    float time_left = period * (1.f - t);
+    float speed     = stride / std::max(period, 1e-3f);
+    if (time_left > dt) speed = std::min(speed, std::max(limit - along, 0.f) / time_left);
+
+    float     bob  = walk_hip_bob * 0.5f * (1.f - std::cos(TWO_PI * t));
+    glm::vec2 want { stance_hip_x + travel * speed * dt,
+                     glm::mix(stance_hip_y0, ankle.y - hip_height, smooth01(t)) - bob };
+
+    float dy     = ankle.y - want.y;
+    float max_dx = std::max(std::sqrt(std::max(reach * reach - dy * dy, 0.f)), along);
+    if ((want.x - ankle.x) * travel > max_dx) want.x = ankle.x + travel * max_dx;
+    stance_hip_x = want.x;
+
+    return solve_leg_ik(want, ankle, facing_dir);
 }
 
 LegPose PlayerCharacter::walking_swing_pose(bool swing_left, float t)
@@ -966,8 +980,8 @@ LegPose PlayerCharacter::walking_swing_pose(bool swing_left, float t)
     if (t < tuck_end) {
         float u    = t / std::max(tuck_end, 1e-3f);
         float span = glm::mix(1.f, 0.5f, down);
-        float uc   = std::clamp(u / span, 0.f, 1.f);
-        float ut   = std::clamp((u - 0.5f * down) / span, 0.f, 1.f);
+        float uc   = smooth01(u / span);
+        float ut   = smooth01((u - 0.5f * down) / span);
         return { glm::mix(swing_phase_start.thigh, thigh_bent_up, ut),
                  glm::mix(swing_phase_start.lower, lower_bent_up, uc) };
     }
@@ -976,17 +990,13 @@ LegPose PlayerCharacter::walking_swing_pose(bool swing_left, float t)
     LegPose held { thigh_bent_up, lower_extended };
     if (t < extend_start) return { thigh_bent_up, lower_bent_up };
     if (t < place_start) {
-        float u = (t - extend_start) / std::max(place_start - extend_start, 1e-3f);
+        float u = smooth01((t - extend_start) / std::max(place_start - extend_start, 1e-3f));
         return { thigh_bent_up, glm::mix(lower_bent_up, lower_extended, u) };
     }
 
-    float     u    = (t - place_start) / std::max(1.f - place_start, 1e-3f);
-    glm::vec2 diff = target - hip;
-    float straight_angle = std::atan2(-diff.x, diff.y); // same convention as solve_leg_ik's chain_phi
-    LegPose straight { straight_angle, straight_angle };
-    LegPose placed   = solve_leg_ik(hip, target, facing_dir);
-    LegPose land     { glm::mix(straight.thigh, placed.thigh, up), glm::mix(straight.lower, placed.lower, up) };
-    return { glm::mix(held.thigh, land.thigh, u), glm::mix(held.lower, land.lower, u) };
+    float   u      = smooth01((t - place_start) / std::max(1.f - place_start, 1e-3f));
+    LegPose placed = solve_leg_ik(hip, target, facing_dir);
+    return { glm::mix(held.thigh, placed.thigh, u), glm::mix(held.lower, placed.lower, u) };
 }
 
 // Knees stay bent throughout: the calf trails the thigh by knee_bend
@@ -995,28 +1005,21 @@ LegPose PlayerCharacter::backward_bent_pose(float thigh, float knee_bend) const
     return { thigh, thigh + facing_dir * knee_bend };
 }
 
-// Planted leg rotates from behind the body to in front of it, pushing the body backward
-LegPose PlayerCharacter::backward_stance_pose(float t) const
-{
-    LegPose end = backward_bent_pose(-facing_dir * backward_stance_lean_angle, backward_knee_bend);
-    return { glm::mix(stance_phase_start.thigh, end.thigh, t),
-             glm::mix(stance_phase_start.lower, end.lower, t) };
-}
-
+// Lift the foot up behind, then set it down exactly on the target at the end of the period
 LegPose PlayerCharacter::backward_swing_pose(bool swing_left, float t)
 {
     LegPose lifted = backward_bent_pose(swing_phase_start.thigh - facing_dir * backward_swing_lift_angle,
                                         backward_swing_knee_bend);
 
     if (t < 1.f/3.f) {
-        float t3 = t / (1.f/3.f);
+        float t3 = smooth01(t / (1.f/3.f));
         return { glm::mix(swing_phase_start.thigh, lifted.thigh, t3),
                  glm::mix(swing_phase_start.lower, lifted.lower, t3) };
     }
-    float     t3   = (t - 1.f/3.f) / (2.f/3.f);
-    glm::vec2 diff = step_target(swing_left) + glm::vec2(0.f, ANKLE_RAISE) - hip_position(swing_left);
-    LegPose   reach = backward_bent_pose(std::atan2(-diff.x, diff.y), backward_knee_bend);
-    return { glm::mix(lifted.thigh, reach.thigh, t3), glm::mix(lifted.lower, reach.lower, t3) };
+    float   t3     = smooth01((t - 1.f/3.f) / (2.f/3.f));
+    LegPose placed = solve_leg_ik(hip_position(swing_left), step_target(swing_left) + glm::vec2(0.f, ANKLE_RAISE),
+                                  facing_dir);
+    return { glm::mix(lifted.thigh, placed.thigh, t3), glm::mix(lifted.lower, placed.lower, t3) };
 }
 
 LegPose PlayerCharacter::crouch_pose() const
@@ -1072,6 +1075,8 @@ void PlayerCharacter::begin_gait_phase()
     stance_phase_start = leg_angle(stance_left);
     swing_phase_start  = leg_angle(!stance_left);
     swing_start_y      = pe->get_position(foot_id(!stance_left)).y;
+    stance_hip_x       = hip_position(stance_left).x;
+    stance_hip_y0      = hip_position(stance_left).y;
 }
 
 // ── update() stages ───────────────────────────────────────────────────────────
@@ -1203,8 +1208,10 @@ void PlayerCharacter::enter_animation_state(AnimationState next)
         break;
     }
     case AnimationState::Walking:
-        gait_timer = 0.f;
-        gait_dir   = move_dir > 0.f ? 1.f : move_dir < 0.f ? -1.f : 0.f;
+        gait_timer   = 0.f;
+        gait_elapsed = 0.f;
+        step_history_count = 0;
+        gait_dir     = move_dir > 0.f ? 1.f : move_dir < 0.f ? -1.f : 0.f;
         if (foot_anchored_l != foot_anchored_r) stance_left = foot_anchored_l;
         else if (foot_anchored_l)               stance_left = last_step_left;
         begin_gait_phase();
@@ -1390,6 +1397,8 @@ void PlayerCharacter::update_walking(float dt)
         if (gait_dir != 0.f) {
             if (!grounded(stance_left) && grounded(!stance_left)) stance_left = !stance_left;
             gait_timer    = 0.f;
+            gait_elapsed  = 0.f;
+            step_history_count = 0;
             swing_lifted  = false;
             stepping_down = false;
             begin_gait_phase();
@@ -1398,10 +1407,12 @@ void PlayerCharacter::update_walking(float dt)
     }
     float travel   = gait_dir != 0.f ? gait_dir : (move_dir > 0.f ? 1.f : -1.f);
     bool  backward = travel * facing_dir < 0.f;
-    float period   = (backward && !walking) ? backward_run_step_period
-                   : backward               ? backward_step_period : step_period;
+    float period   = std::max((backward && !walking) ? backward_run_step_period
+                            : backward               ? backward_step_period : step_period, 1e-3f);
+    float stride   = backward ? backward_stride : walk_stride;
 
-    gait_timer = std::min(gait_timer + dt, period);
+    gait_timer    = std::min(gait_timer + dt, period);
+    gait_elapsed += dt;
     float t_pre = std::clamp(gait_timer / period, 0.f, 1.f);
 
     if (t_pre < 2.f/3.f && !foot_anchored(stance_left) && grounded(stance_left))
@@ -1417,17 +1428,23 @@ void PlayerCharacter::update_walking(float dt)
     bool  swing_down = (swing_lifted || t_pre >= 1.f) && grounded(pre_swing_left) &&
         (!step_down || swing_y >= step_target(pre_swing_left).y - foot_land_dist ||
                        swing_y >= pe->get_position(foot_id(stance_left)).y + 1.f);
-    bool switched = t_pre >= 1.f/3.f &&
+    bool switched = t_pre >= std::clamp(step_land_window, 0.f, 1.f) &&
                     (swing_down ||
-                     (!no_foothold && t_pre >= 2.f/3.f && foot_near_step_target(pre_swing_left)));
+                     (!no_foothold && t_pre >= 1.f && foot_near_step_target(pre_swing_left)));
 
-    bool swing_landed = grounded(pre_swing_left) || no_foothold;
-    if (t_pre >= 2.f/3.f && !switched && !step_down && swing_landed) release_anchor(stance_left);
+    if (no_foothold && t_pre >= 2.f/3.f && !switched) release_anchor(stance_left);
 
     if (switched) {
-        if (swing_lifted) last_step_left = pre_swing_left;
+        if (swing_lifted) {
+            last_step_left = pre_swing_left;
+            size_t i = step_history_count++ % STEP_HISTORY;
+            step_history_time[i]   = gait_elapsed;
+            step_history_length[i] = std::abs(pe->get_position(foot_id(pre_swing_left)).x -
+                                              pe->get_position(foot_id(stance_left)).x);
+        }
         stepping_down = false;
-        gait_timer  = 0.f;
+        gait_timer   = 0.f;
+        gait_elapsed = 0.f;
         stance_left = !stance_left;
         begin_gait_phase();
         if (swing_lifted) step_commit_dir = 0.f;
@@ -1439,9 +1456,7 @@ void PlayerCharacter::update_walking(float dt)
 
     if (grounded(stance_left) || no_foothold) release_anchor(swing_left);
 
-    // Search ahead of the torso in the direction of travel and traverse backwards to find a point
-    float offset   = backward ? backward_search_offset_x : swing_search_offset_x;
-    float search_x = position().x + travel * offset;
+    float search_x = hip_position(swing_left).x + travel * 0.5f * stride;
     find_swing_foothold(swing_left, search_x, search_x - travel * swing_search_back);
 
     if (switched)
@@ -1455,13 +1470,9 @@ void PlayerCharacter::update_walking(float dt)
     trail_lift_blend = ramp(pe->get_position(foot_id(stance_left)).y - swing_start_y);
 
     float t = std::clamp(gait_timer / period, 0.f, 1.f);
-    if (backward) {
-        leg_target(stance_left) = backward_stance_pose(t);
-        leg_target(swing_left)  = backward_swing_pose(swing_left, t);
-    } else {
-        leg_target(stance_left) = walking_stance_pose(t);
-        leg_target(swing_left)  = walking_swing_pose(swing_left, t);
-    }
+    leg_target(stance_left) = walking_stance_pose(t, dt, travel, stride, period,
+                                                  backward ? backward_hip_height : walk_hip_height);
+    leg_target(swing_left)  = backward ? backward_swing_pose(swing_left, t) : walking_swing_pose(swing_left, t);
 
     // TODO: fix stepping down logic - doesn't work too well
     stepping_down = t >= 1.f && !no_foothold && (stepping_down || foothold_too_low) && foot_anchored(stance_left);
@@ -2071,6 +2082,18 @@ void PlayerCharacter::draw_debug_ui() const
     if (anim_state == AnimationState::Walking)
         ImGui::Text("Walk: t %.2f  stance %s  dir %+.0f  commit %+.0f  lifted %s",
                     gait_timer, stance_left ? "L" : "R", gait_dir, step_commit_dir, yn(swing_lifted));
+    if (step_history_count > 0) {
+        size_t n = std::min<size_t>(step_history_count, STEP_HISTORY);
+        float  t_min = 1e9f, t_max = 0.f, t_sum = 0.f, l_sum = 0.f;
+        for (size_t i = 0; i < n; ++i) {
+            t_min  = std::min(t_min, step_history_time[i]);
+            t_max  = std::max(t_max, step_history_time[i]);
+            t_sum += step_history_time[i];
+            l_sum += step_history_length[i];
+        }
+        ImGui::Text("Last %zu steps: time %.3fs avg (spread %.3fs)  length %.1f avg",
+                    n, t_sum / n, t_max - t_min, l_sum / n);
+    }
     ImGui::Text("Climb: ahead %.0f deg (enter %.0f, exit %.0f)  goal %.1f below torso (max %.1f)  step boundary %s",
                 glm::degrees(climb_angle_ahead), glm::degrees(climb_enter_angle), glm::degrees(climb_exit_angle),
                 climb_goal_below, climb_goal_below_torso, yn(at_step_boundary()));

@@ -58,7 +58,7 @@ layout(std430, set=0, binding=2) coherent buffer GridDst {
     int grid_dst[];
 };
 
-// vel_image: .rg = solid velocity (px/s), .b = SDF value (negative = inside solid), .a = solid flag
+// vel_image: .rg = solid velocity (px/s), .b = unused, .a = solid flag
 layout(rgba16f, set=1, binding=0) uniform readonly image2D vel_image;
 
 int   encode_fp(float v)  { return int(v * float(pc.fixed_point_mult)); }
@@ -241,29 +241,6 @@ void main() {
             // Integrate in screen space, then convert back to world space.
             sp = project_guardian(sp + p.displacement);
             p.position = sp + pc.camera_offset;
-
-            // ── Particle-level SDF push-out ──────────────────────────────────
-            // vel_image is in screen space; sample using sp (screen position).
-            {
-                ivec2 pix = clamp(ivec2(floor(sp)),
-                                  ivec2(0), ivec2(pc.grid_size) * int(pc.cell_size) - ivec2(1));
-                float sv = imageLoad(vel_image, pix).b;
-                if (sv < 0.0) {
-                    float depth = -sv;
-                    ivec2 lo = max(pix - ivec2(1), ivec2(0));
-                    ivec2 hi = min(pix + ivec2(1), ivec2(pc.grid_size) * int(pc.cell_size) - ivec2(1));
-                    float dx = imageLoad(vel_image, ivec2(hi.x, pix.y)).b
-                             - imageLoad(vel_image, ivec2(lo.x, pix.y)).b;
-                    float dy = imageLoad(vel_image, ivec2(pix.x, hi.y)).b
-                             - imageLoad(vel_image, ivec2(pix.x, lo.y)).b;
-                    float glen = length(vec2(dx, dy));
-                    if (glen > 1e-6) {
-                        vec2 normal = vec2(dx, dy) / glen;
-                        sp         += depth * normal;
-                        p.position  = sp + pc.camera_offset;
-                    }
-                }
-            }
         }
 
         particles[idx] = p;

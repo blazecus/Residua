@@ -21,6 +21,7 @@ bool CharacterConfig::load(const char* path)
 
     limb_sprites.clear();
     limb_parents.clear();
+    limb_densities.clear();
     joints.clear();
     joint_for_child.clear();
     draw_order.clear();

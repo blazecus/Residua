@@ -371,9 +371,47 @@ static std::vector<PixelComponent> line_crack_partition(
         p0.pos + rb.com_local + half, p1.pos + rb.com_local + half, rng);
 }
 
+// TODO: rework fracture
+static glm::vec2 thickest_pixel(const RigidBody& rb, uint32_t bw, uint32_t bh)
+{
+    constexpr uint16_t INF = 0xFFFF;
+    std::vector<uint16_t> d(bw * bh);
+    for (uint32_t i = 0; i < bw * bh; i++)
+        d[i] = rb.sprite.pixels[i].a > 0.f ? INF : 0;
+
+    // Outside the image counts as empty
+    auto at = [&](int x, int y) -> uint32_t {
+        if (x < 0 || y < 0 || x >= (int)bw || y >= (int)bh) return 0;
+        return d[(uint32_t)y * bw + (uint32_t)x];
+    };
+    auto relax = [&](int x, int y, int dx0, int dy0, int dx1, int dy1, int dx2, int dy2, int dx3, int dy3) {
+        uint16_t& c = d[(uint32_t)y * bw + (uint32_t)x];
+        if (c == 0) return;
+        uint32_t best = c;
+        best = std::min(best, at(x + dx0, y + dy0) + 3); 
+        best = std::min(best, at(x + dx1, y + dy1) + 4);  
+        best = std::min(best, at(x + dx2, y + dy2) + 3);
+        best = std::min(best, at(x + dx3, y + dy3) + 4);
+        c = (uint16_t)std::min<uint32_t>(best, INF);
+    };
+
+    for (int y = 0; y < (int)bh; y++)          
+        for (int x = 0; x < (int)bw; x++)
+            relax(x, y, -1, 0, -1, -1, 0, -1, 1, -1);
+    for (int y = (int)bh - 1; y >= 0; y--)       
+        for (int x = (int)bw - 1; x >= 0; x--)
+            relax(x, y, 1, 0, 1, 1, 0, 1, -1, 1);
+
+    uint32_t best_i = 0;
+    for (uint32_t i = 1; i < bw * bh; i++)
+        if (d[i] > d[best_i]) best_i = i;
+    if (d[best_i] == 0) return { bw * 0.5f, bh * 0.5f };
+    return { (best_i % bw) + 0.5f, (best_i / bw) + 0.5f };
+}
+
 /**
  * fallback case for small partitions from contact point crack
- * instead builds a crack from the thickest point in the sdf to the closest edge
+ * instead builds a crack from the thickest point of the sprite to the closest edge
  */
 static std::vector<PixelComponent> thickest_point_partition(
     const RigidBody& rb, uint32_t bw, uint32_t bh, uint32_t& rng)
@@ -384,7 +422,7 @@ static std::vector<PixelComponent> thickest_point_partition(
     if (total_area < MIN_BODY_AREA_TO_FRACTURE) return {};
 
     glm::vec2 half(bw * 0.5f, bh * 0.5f);
-    glm::vec2 origin_local = rb.thickest_px - rb.com_local - half;
+    glm::vec2 origin_local = thickest_pixel(rb, bw, bh) - rb.com_local - half;
 
     // First edge: the single closest point on the boundary to the thickest
     // point, in any direction.
@@ -519,7 +557,6 @@ static void split_body_into_fragments(
             ? frac_thresh * (new_rb.mass / orig_mass)
             : frac_thresh;
         new_rb.generate_shape();
-        new_rb.generate_sdf();
         new_com_local_arr[ci] = new_rb.com_local;
 
         // Offset of new fragment COM from original COM, in original local frame
@@ -668,7 +705,7 @@ void PhysicsEngine::fracture_dirty_bodies()
         // basically it will prevent weird edge cases, particularly for in terms of the size of the fractured bodies
         enforce_fragment_limits(components, bw, bh, MAX_FRAGMENTS);
 
-        // -- No split: update mass incrementally, regenerate shape + patch SDF --
+        // -- No split: update mass incrementally, regenerate shape --
         if (components.size() == 1) {
             // Incremental mass/inertia update (skip for static bodies).
             if (rb.inv_mass != 0.f && di.del_count > 0.f) {
@@ -699,33 +736,6 @@ void PhysicsEngine::fracture_dirty_bodies()
 
             // new outline; backends pick it up on their next step
             rb.generate_shape();
-
-            // patch sdf
-            {
-                int max_dim = std::max(di.px_max - di.px_min + 1,
-                                       di.py_max - di.py_min + 1);
-                int margin  = max_dim + 2;       // sprite-pixel margin
-                uint32_t s  = SDF_SCALE;
-                uint32_t sdf_w = bw * s;
-                uint32_t sdf_h = bh * s;
-
-                uint32_t sdf_x0 = (uint32_t)std::max(0, di.px_min * (int)s - margin * (int)s);
-                uint32_t sdf_y0 = (uint32_t)std::max(0, di.py_min * (int)s - margin * (int)s);
-                uint32_t sdf_x1 = std::min(sdf_w - 1u,
-                    (uint32_t)(di.px_max * (int)s + (int)s - 1 + margin * (int)s));
-                uint32_t sdf_y1 = std::min(sdf_h - 1u,
-                    (uint32_t)(di.py_max * (int)s + (int)s - 1 + margin * (int)s));
-
-                patch_sdf_region(rb.sprite, rb.shape, rb.com_local, s,
-                                 sdf_x0, sdf_y0, sdf_x1, sdf_y1, rb.sdf);
-
-                // Upload only the patched rows to the GPU buffer.
-                auto* sdf_dst = static_cast<float*>(sdf_data_buf.info.pMappedData);
-                for (uint32_t py = sdf_y0; py <= sdf_y1; py++)
-                    std::memcpy(sdf_dst + bdi.sdf_offset + py * sdf_w + sdf_x0,
-                                rb.sdf.data()             + py * sdf_w + sdf_x0,
-                                (sdf_x1 - sdf_x0 + 1) * sizeof(float));
-            }
             continue;
         }
 

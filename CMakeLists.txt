@@ -63,22 +63,18 @@ set(RESIDUA_COMMON_SOURCES
   src/renderer/vk_images.h
   src/renderer/vk_initializers.cpp
   src/renderer/vk_initializers.h
-  src/renderer/compute_effects.h
   src/renderer/vk_pipelines.cpp
   src/renderer/vk_pipelines.h
   src/renderer/vk_descriptors.cpp
   src/renderer/vk_descriptors.h
   src/physics/body_image.cpp
   src/physics/body_image.h
-  src/physics/lbvh.h
   src/physics/physics_world.cpp
   src/physics/physics_world.h
   src/physics/shape_gen.cpp
   src/physics/shape_gen.h
   src/physics/rigid_body.cpp
   src/physics/rigid_body.h
-  src/physics/collision.cpp
-  src/physics/collision.h
   src/physics/joint.h
   src/physics/physics_backend.h
   src/physics/physics_engine.cpp
@@ -98,6 +94,8 @@ set(RESIDUA_COMMON_SOURCES
   src/game/player/animation_clip.cpp
   src/game/player/player_character.h
   src/game/player/player_character.cpp
+  src/game/player/ragdoll_controller.h
+  src/game/player/ragdoll_controller.cpp
 )
 
 # ── Game executable ───────────────────────────────────────────────────────────

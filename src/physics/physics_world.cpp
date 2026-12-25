@@ -1,20 +1,7 @@
 #include "physics_world.h"
 #include "shape_gen.h"
-#include <glm/gtx/rotate_vector.hpp>
 #include <algorithm>
-#include <chrono>
 #include <cmath>
-
-AABB compute_world_aabb(const RigidBody& rb) {
-    glm::vec2 mn( 1e20f,  1e20f);
-    glm::vec2 mx(-1e20f, -1e20f);
-    for (const glm::vec2& v : rb.shape) {
-        glm::vec2 w = glm::vec2(rb.position) + glm::rotate(v, rb.position.z);
-        mn = glm::min(mn, w);
-        mx = glm::max(mx, w);
-    }
-    return { mn, mx };
-}
 
 uint32_t PhysicsWorld::add_body(RigidBody& rb) {
     if (!open_slots.empty()) {
@@ -69,15 +56,8 @@ uint32_t PhysicsWorld::add_static_rect(glm::vec2 center, float w, float h) {
     img.pixels.assign(iw * ih, glm::vec4(1.f));
 
     rb.sprite = img;
-    rb.sdf    = generate_sdf(img, rb.shape, glm::vec2(0.f), SDF_SCALE);
-    rb.sdf_w  = iw * SDF_SCALE;
-    rb.sdf_h  = ih * SDF_SCALE;
 
     return add_body(rb);
-}
-
-RigidBody& PhysicsWorld::get_body(uint32_t index) {
-    return bodies[index];
 }
 
 // Jointed bodies don't collide with each other
@@ -159,27 +139,4 @@ void PhysicsWorld::clear() {
     }
     contacts.clear();
     pending_fractures.clear();
-}
-
-void PhysicsWorld::prepare_queries() {
-    stats.num_bodies = 0;
-    for (uint32_t i = 0; i < (uint32_t)active.size(); i++)
-        if (active[i]) stats.num_bodies++;
-
-    auto t0 = std::chrono::system_clock::now();
-    build_lbvh();
-    auto t1 = std::chrono::system_clock::now();
-
-    stats.lbvh_ms = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count() / 1000.f;
-}
-
-void PhysicsWorld::build_lbvh() {
-    lbvh_boxes.clear();
-    lbvh_index_map.clear();
-    for (uint32_t i = 0; i < (uint32_t)bodies.size(); i++) {
-        if (!active[i] || bodies[i].shape.empty()) continue;
-        lbvh_boxes.push_back(compute_world_aabb(bodies[i]));
-        lbvh_index_map.push_back(i);
-    }
-    lbvh_build(lbvh, lbvh_boxes);
 }
