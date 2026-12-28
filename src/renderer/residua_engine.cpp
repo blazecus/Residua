@@ -1,17 +1,18 @@
-#include <iostream>
 #include "residua_engine.h"
-
 
 #include <VkBootstrap.h>
 
+#include "imgui.h"
 #include "imgui_impl_sdl2.h"
 #include "imgui_impl_vulkan.h"
 
-#include <glm/gtx/transform.hpp>
-
 #define VMA_IMPLEMENTATION
 #include "vk_mem_alloc.h"
+
 #include <array>
+#include <cassert>
+#include <cmath>
+#include <cstring>
 #include <tracy/Tracy.hpp>
 #include <tracy/TracyC.h>
 
@@ -24,38 +25,28 @@ ResiduaEngine& ResiduaEngine::Get()
     return *loadedEngine;
 }
 
-void ResiduaEngine::init(
-    VkExtent2D windowExtent,
-    struct SDL_Window* window
-) {
+void ResiduaEngine::init(VkExtent2D windowExtent, struct SDL_Window* window)
+{
     _windowExtent = windowExtent;
-    _window = window;
+    _window       = window;
 
-    // only one engine initialization is allowed with the application.
     assert(loadedEngine == nullptr);
     loadedEngine = this;
 
     init_vulkan();
-
     init_swapchain();
-
     init_commands();
-
     init_sync_structures();
-
     init_descriptors();
-
+    init_sprites();
     init_imgui();
 
-    // everything went fine
     _isInitialized = true;
 }
 
 void ResiduaEngine::cleanup()
 {
     if (_isInitialized) {
-
-        // make sure the gpu has stopped doing its things
         vkDeviceWaitIdle(_device);
 
         for (auto& frame : _frames) {
@@ -74,196 +65,198 @@ void ResiduaEngine::cleanup()
         vkb::destroy_debug_utils_messenger(_instance, _debug_messenger);
         vkDestroyInstance(_instance, nullptr);
     }
+    loadedEngine = nullptr;
 }
 
 void ResiduaEngine::draw_main(VkCommandBuffer cmd)
 {
-	if (physics_engine) {
-		physics_engine->dispatch(cmd, _dt);
-	}
+    VkClearColorValue clear { { clear_color.r, clear_color.g, clear_color.b, clear_color.a } };
+    VkImageSubresourceRange range = vkinit::image_subresource_range(VK_IMAGE_ASPECT_COLOR_BIT);
+    vkCmdClearColorImage(cmd, _drawImage.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
+
+    VkMemoryBarrier2 barrier {
+        .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask  = VK_PIPELINE_STAGE_2_CLEAR_BIT,
+        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+    };
+    VkDependencyInfo dep { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &barrier };
+    vkCmdPipelineBarrier2(cmd, &dep);
+
+    sprites.record(cmd, _drawImage);
+
+    if (compute_callback) compute_callback(cmd);
 }
 
 void ResiduaEngine::draw_imgui(VkCommandBuffer cmd, VkImageView targetImageView)
 {
-	VkRenderingAttachmentInfo colorAttachment = vkinit::attachment_info(targetImageView, nullptr, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	VkRenderingInfo renderInfo = vkinit::rendering_info(_windowExtent, &colorAttachment, nullptr);
+    VkRenderingAttachmentInfo colorAttachment = vkinit::attachment_info(targetImageView, nullptr, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    VkRenderingInfo renderInfo = vkinit::rendering_info(_swapchainExtent, &colorAttachment, nullptr);
 
-	vkCmdBeginRendering(cmd, &renderInfo);
-
-	ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
-
-	vkCmdEndRendering(cmd);
+    vkCmdBeginRendering(cmd, &renderInfo);
+    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
+    vkCmdEndRendering(cmd);
 }
 
 void ResiduaEngine::draw()
 {
-	ZoneScoped;
-	//wait until the gpu has finished rendering the last frame. Timeout of 1 second
-	{
-		ZoneScopedN("Wait render fence");
-		VK_CHECK(vkWaitForFences(_device, 1, &get_current_frame()._renderFence, true, 1000000000));
-	}
+    ZoneScoped;
+    // wait for last frame, timeout on 1 second
+    {
+        ZoneScopedN("Wait render fence");
+        VK_CHECK(vkWaitForFences(_device, 1, &get_current_frame()._renderFence, true, 1000000000));
+    }
 
-	get_current_frame()._deletionQueue.flush();
-	//request image from the swapchain
-	uint32_t swapchainImageIndex;
+    get_current_frame()._deletionQueue.flush();
+    get_current_frame()._frameDescriptors.clear_pools(_device);
 
-	TracyCZoneN(acquire_zone, "Acquire swapchain image", true);
-	VkResult e = vkAcquireNextImageKHR(_device, _swapchain, 1000000000, get_current_frame()._swapchainSemaphore, nullptr, &swapchainImageIndex);
-	TracyCZoneEnd(acquire_zone);
-	if (e == VK_ERROR_OUT_OF_DATE_KHR) {
-        resize_requested = true;
-		return ;
-	}
-	_drawExtent.height = std::min(_swapchainExtent.height, _drawImage.imageExtent.height);
-	_drawExtent.width  = std::min(_swapchainExtent.width,  _drawImage.imageExtent.width);
+    uint32_t swapchainImageIndex;
 
-	VK_CHECK(vkResetFences(_device, 1, &get_current_frame()._renderFence));
-
-	//now that we are sure that the commands finished executing, we can safely reset the command buffer to begin recording again.
-	VK_CHECK(vkResetCommandBuffer(get_current_frame()._mainCommandBuffer, 0));
-
-	//naming it cmd for shorter writing
-	VkCommandBuffer cmd = get_current_frame()._mainCommandBuffer;
-
-	//begin the command buffer recording. We will use this command buffer exactly once, so we want to let vulkan know that
-	VkCommandBufferBeginInfo cmdBeginInfo = vkinit::command_buffer_begin_info(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
-
-	VK_CHECK(vkBeginCommandBuffer(cmd, &cmdBeginInfo));
-
-	// transition our main draw image into general layout so we can write into it
-	// we will overwrite it all so we dont care about what was the older layout
-	vkutil::transition_image(cmd, _drawImage.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-
-	draw_main(cmd);
-
-	vkutil::transition_image(cmd, _swapchainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-
-	AllocatedImage* phys_out = physics_engine ? &physics_engine->output_screen : nullptr;
-	if (phys_out) {
-		vkutil::transition_image(cmd, phys_out->image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-		vkutil::copy_image_to_image(cmd, phys_out->image, _swapchainImages[swapchainImageIndex],
-			{ PHYSICS_WIDTH, PHYSICS_HEIGHT }, _swapchainExtent);
-		vkutil::transition_image(cmd, phys_out->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
-	} else {
-		vkutil::transition_image(cmd, _drawImage.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-		vkutil::copy_image_to_image(cmd, _drawImage.image, _swapchainImages[swapchainImageIndex], _drawExtent, _swapchainExtent);
-	}
-
-	// set swapchain image layout to Attachment Optimal so we can draw it
-	vkutil::transition_image(cmd, _swapchainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-
-	//draw imgui into the swapchain image
-	draw_imgui(cmd, _swapchainImageViews[swapchainImageIndex]);
-
-	// set swapchain image layout to Present so we can draw it
-	vkutil::transition_image(cmd, _swapchainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-
-	//finalize the command buffer (we can no longer add commands, but it can now be executed)
-	VK_CHECK(vkEndCommandBuffer(cmd));
-
-	//prepare the submission to the queue.
-	//we want to wait on the _presentSemaphore, as that semaphore is signaled when the swapchain is ready
-	//we will signal the _renderSemaphore, to signal that rendering has finished
-
-	VkCommandBufferSubmitInfo cmdinfo = vkinit::command_buffer_submit_info(cmd);
-
-	VkSemaphoreSubmitInfo waitInfo = vkinit::semaphore_submit_info(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR, get_current_frame()._swapchainSemaphore);
-	VkSemaphoreSubmitInfo signalInfo = vkinit::semaphore_submit_info(VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, _renderSemaphores[swapchainImageIndex]);
-
-	VkSubmitInfo2 submit = vkinit::submit_info(&cmdinfo, &signalInfo, &waitInfo);
-
-	//submit command buffer to the queue and execute it.
-	// _renderFence will now block until the graphic commands finish execution
-	{
-		ZoneScopedN("Queue submit");
-		VK_CHECK(vkQueueSubmit2(_graphicsQueue, 1, &submit, get_current_frame()._renderFence));
-	}
-
-	//prepare present
-	// this will put the image we just rendered to into the visible window.
-	// we want to wait on the _renderSemaphore for that,
-	// as its necessary that drawing commands have finished before the image is displayed to the user
-	VkPresentInfoKHR presentInfo = vkinit::present_info();
-
-	presentInfo.pSwapchains = &_swapchain;
-	presentInfo.swapchainCount = 1;
-
-	presentInfo.pWaitSemaphores = &_renderSemaphores[swapchainImageIndex];
-	presentInfo.waitSemaphoreCount = 1;
-
-	presentInfo.pImageIndices = &swapchainImageIndex;
-
-	TracyCZoneN(present_zone, "Present", true);
-	VkResult presentResult = vkQueuePresentKHR(_graphicsQueue, &presentInfo);
-	TracyCZoneEnd(present_zone);
-	if (e == VK_ERROR_OUT_OF_DATE_KHR) {
+    TracyCZoneN(acquire_zone, "Acquire swapchain image", true);
+    VkResult e = vkAcquireNextImageKHR(_device, _swapchain, 1000000000, get_current_frame()._swapchainSemaphore, nullptr, &swapchainImageIndex);
+    TracyCZoneEnd(acquire_zone);
+    if (e == VK_ERROR_OUT_OF_DATE_KHR) {
         resize_requested = true;
         return;
-	}
-	//increase the number of frames drawn
-	_frameNumber++;
+    }
+    _drawExtent     = { _drawImage.imageExtent.width, _drawImage.imageExtent.height };
+    _canvasViewport = canvas_viewport(_swapchainExtent);
+
+    VK_CHECK(vkResetFences(_device, 1, &get_current_frame()._renderFence));
+
+    // ---
+    VK_CHECK(vkResetCommandBuffer(get_current_frame()._mainCommandBuffer, 0));
+
+    VkCommandBuffer cmd = get_current_frame()._mainCommandBuffer;
+
+    VkCommandBufferBeginInfo cmdBeginInfo = vkinit::command_buffer_begin_info(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+    VK_CHECK(vkBeginCommandBuffer(cmd, &cmdBeginInfo));
+
+    // put into general layout to draw in
+    vkutil::transition_image(cmd, _drawImage.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+
+    draw_main(cmd);
+
+    // upscale the canvas into the swapchain image: black bars, then the canvas in the middle
+    VkImage swapchainImage = _swapchainImages[swapchainImageIndex];
+    vkutil::transition_image(cmd, _drawImage.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    vkutil::transition_image(cmd, swapchainImage, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+    VkClearColorValue black { { 0.f, 0.f, 0.f, 1.f } };
+    VkImageSubresourceRange range = vkinit::image_subresource_range(VK_IMAGE_ASPECT_COLOR_BIT);
+    vkCmdClearColorImage(cmd, swapchainImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+
+    VkMemoryBarrier2 clearDone {
+        .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask  = VK_PIPELINE_STAGE_2_CLEAR_BIT,
+        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask  = VK_PIPELINE_STAGE_2_BLIT_BIT,
+        .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+    };
+    VkDependencyInfo clearDep { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &clearDone };
+    vkCmdPipelineBarrier2(cmd, &clearDep);
+
+    vkutil::copy_image_to_image(cmd, _drawImage.image, swapchainImage, _drawExtent, _canvasViewport.rect);
+
+    // draw imgui straight into the swapchain image
+    vkutil::transition_image(cmd, _swapchainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    draw_imgui(cmd, _swapchainImageViews[swapchainImageIndex]);
+
+    // set swapchain image layout to Present so we can show it on the screen
+    vkutil::transition_image(cmd, _swapchainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+
+    VK_CHECK(vkEndCommandBuffer(cmd));
+
+    // wait on the swapchain semaphore (image is ready to be drawn to),
+    // signal the render semaphore (drawing has finished, image can be presented)
+    VkCommandBufferSubmitInfo cmdinfo = vkinit::command_buffer_submit_info(cmd);
+
+    VkSemaphoreSubmitInfo waitInfo   = vkinit::semaphore_submit_info(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR, get_current_frame()._swapchainSemaphore);
+    VkSemaphoreSubmitInfo signalInfo = vkinit::semaphore_submit_info(VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, _renderSemaphores[swapchainImageIndex]);
+
+    VkSubmitInfo2 submit = vkinit::submit_info(&cmdinfo, &signalInfo, &waitInfo);
+
+    // _renderFence will now block until the commands finish execution
+    {
+        ZoneScopedN("Queue submit");
+        VK_CHECK(vkQueueSubmit2(_graphicsQueue, 1, &submit, get_current_frame()._renderFence));
+    }
+
+    VkPresentInfoKHR presentInfo = vkinit::present_info();
+
+    presentInfo.pSwapchains    = &_swapchain;
+    presentInfo.swapchainCount = 1;
+
+    presentInfo.pWaitSemaphores    = &_renderSemaphores[swapchainImageIndex];
+    presentInfo.waitSemaphoreCount = 1;
+
+    presentInfo.pImageIndices = &swapchainImageIndex;
+
+    TracyCZoneN(present_zone, "Present", true);
+    VkResult presentResult = vkQueuePresentKHR(_graphicsQueue, &presentInfo);
+    TracyCZoneEnd(present_zone);
+    if (presentResult == VK_ERROR_OUT_OF_DATE_KHR || presentResult == VK_SUBOPTIMAL_KHR) {
+        resize_requested = true;
+    }
+
+    _frameNumber++;
 }
 
-void ResiduaEngine::process_renderer_input(SDL_Event& e) {
-
-	if (e.type == SDL_WINDOWEVENT) {
-
-		if (e.window.event == SDL_WINDOWEVENT_RESIZED) {
-			resize_requested = true;
-		}
-	}
+void ResiduaEngine::process_renderer_input(SDL_Event& e)
+{
+    if (e.type == SDL_WINDOWEVENT) {
+        if (e.window.event == SDL_WINDOWEVENT_RESIZED) {
+            resize_requested = true;
+        }
+        if (e.window.event == SDL_WINDOWEVENT_MINIMIZED) freeze_rendering = true;
+        if (e.window.event == SDL_WINDOWEVENT_RESTORED)  freeze_rendering = false;
+    }
 
     ImGui_ImplSDL2_ProcessEvent(&e);
 }
 
-void ResiduaEngine::draw_frame() {
+void ResiduaEngine::draw_frame()
+{
     ZoneScoped;
     auto start = std::chrono::system_clock::now();
 
-	if (resize_requested) {
-		resize_swapchain();
-	}
+    if (resize_requested) {
+        resize_swapchain();
+    }
 
-	// imgui new frame
-	ImGui_ImplVulkan_NewFrame();
-	ImGui_ImplSDL2_NewFrame();
+    ImGui_ImplVulkan_NewFrame();
+    ImGui_ImplSDL2_NewFrame();
+    ImGui::NewFrame();
 
-	ImGui::NewFrame();
+    {
+        ZoneScopedN("ImGui");
+        if (ui_callback) ui_callback();
+        ImGui::Render();
+    }
 
-	{
-		ZoneScopedN("ImGui");
-		if (ui_callback) ui_callback();
-		ImGui::Render();
-	}
+    draw();
 
-	draw();
+    auto end     = std::chrono::system_clock::now();
+    auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
 
-	auto end = std::chrono::system_clock::now();
-	auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
-
-	stats.frametime = elapsed.count() / 1000.f;
+    stats.frametime = elapsed.count() / 1000.f;
 }
 
 AllocatedBuffer ResiduaEngine::create_buffer(size_t allocSize, VkBufferUsageFlags usage, VmaMemoryUsage memoryUsage)
 {
-    // allocate buffer
     VkBufferCreateInfo bufferInfo = {};
     bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bufferInfo.pNext = nullptr;
-    bufferInfo.size = allocSize;
-
+    bufferInfo.size  = allocSize;
     bufferInfo.usage = usage;
 
     VmaAllocationCreateInfo vmaallocInfo = {};
     vmaallocInfo.usage = memoryUsage;
     vmaallocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    AllocatedBuffer newBuffer;
 
-    // allocate the buffer
+    AllocatedBuffer newBuffer;
     VK_CHECK(vmaCreateBuffer(_allocator, &bufferInfo, &vmaallocInfo, &newBuffer.buffer, &newBuffer.allocation,
         &newBuffer.info));
-
     return newBuffer;
 }
 
@@ -275,30 +268,24 @@ AllocatedImage ResiduaEngine::create_image(VkExtent3D size, VkFormat format, VkI
 
     VkImageCreateInfo img_info = vkinit::image_create_info(format, usage, size);
     if (mipmapped) {
-		img_info.mipLevels = static_cast<uint32_t>(std::floor(std::log2(std::max(size.width, size.height)))) + 1;
+        img_info.mipLevels = static_cast<uint32_t>(std::floor(std::log2(std::max(size.width, size.height)))) + 1;
     }
 
-    // always allocate images on dedicated GPU memory
     VmaAllocationCreateInfo allocinfo = {};
-    allocinfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+    allocinfo.usage         = VMA_MEMORY_USAGE_GPU_ONLY;
     allocinfo.requiredFlags = VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
-    // allocate and create the image
     VK_CHECK(vmaCreateImage(_allocator, &img_info, &allocinfo, &newImage.image, &newImage.allocation, nullptr));
 
-    // if the format is a depth format, we will need to have it use the correct
-    // aspect flag
     VkImageAspectFlags aspectFlag = VK_IMAGE_ASPECT_COLOR_BIT;
     if (format == VK_FORMAT_D32_SFLOAT) {
         aspectFlag = VK_IMAGE_ASPECT_DEPTH_BIT;
     }
 
-    // build a image-view for the image
     VkImageViewCreateInfo view_info = vkinit::imageview_create_info(format, newImage.image, aspectFlag);
     view_info.subresourceRange.levelCount = img_info.mipLevels;
 
     VK_CHECK(vkCreateImageView(_device, &view_info, nullptr, &newImage.imageView));
-
     return newImage;
 }
 
@@ -315,22 +302,15 @@ AllocatedImage ResiduaEngine::create_image(void* data, VkExtent3D size, VkFormat
         vkutil::transition_image(cmd, new_image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
         VkBufferImageCopy copyRegion = {};
-        copyRegion.bufferOffset = 0;
-        copyRegion.bufferRowLength = 0;
-        copyRegion.bufferImageHeight = 0;
-
         copyRegion.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        copyRegion.imageSubresource.mipLevel = 0;
-        copyRegion.imageSubresource.baseArrayLayer = 0;
         copyRegion.imageSubresource.layerCount = 1;
         copyRegion.imageExtent = size;
 
-        // copy the buffer into the image
         vkCmdCopyBufferToImage(cmd, uploadbuffer.buffer, new_image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
             &copyRegion);
 
         if (mipmapped) {
-            vkutil::generate_mipmaps(cmd, new_image.image,VkExtent2D{new_image.imageExtent.width,new_image.imageExtent.height});
+            vkutil::generate_mipmaps(cmd, new_image.image, VkExtent2D { new_image.imageExtent.width, new_image.imageExtent.height });
         } else {
             vkutil::transition_image(cmd, new_image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -338,6 +318,31 @@ AllocatedImage ResiduaEngine::create_image(void* data, VkExtent3D size, VkFormat
     });
     destroy_buffer(uploadbuffer);
     return new_image;
+}
+
+CanvasViewport ResiduaEngine::canvas_viewport(VkExtent2D screen)
+{
+    // scale to largest whole number
+    float fit   = std::min(float(screen.width) / CANVAS_WIDTH, float(screen.height) / CANVAS_HEIGHT);
+    float scale = fit >= 1.f ? std::floor(fit) : fit;
+
+    uint32_t w = std::max(1u, uint32_t(CANVAS_WIDTH  * scale));
+    uint32_t h = std::max(1u, uint32_t(CANVAS_HEIGHT * scale));
+    CanvasViewport v;
+    v.rect  = { { int32_t(screen.width - w) / 2, int32_t(screen.height - h) / 2 }, { w, h } };
+    v.scale = scale;
+    return v;
+}
+
+glm::vec2 ResiduaEngine::window_to_canvas(glm::vec2 window_pos) const
+{
+    // SDL reports mouse positions in window coordinates, which can differ from swapchain pixels
+    int w, h;
+    SDL_GetWindowSize(_window, &w, &h);
+    glm::vec2 pixels = window_pos * glm::vec2(float(_swapchainExtent.width) / std::max(w, 1),
+                                              float(_swapchainExtent.height) / std::max(h, 1));
+    glm::vec2 offset(float(_canvasViewport.rect.offset.x), float(_canvasViewport.rect.offset.y));
+    return (pixels - offset) / _canvasViewport.scale;
 }
 
 FrameData& ResiduaEngine::get_current_frame()
@@ -351,23 +356,16 @@ void ResiduaEngine::immediate_submit(std::function<void(VkCommandBuffer cmd)>&& 
     VK_CHECK(vkResetCommandBuffer(_immCommandBuffer, 0));
 
     VkCommandBuffer cmd = _immCommandBuffer;
-    // begin the command buffer recording. We will use this command buffer exactly
-    // once, so we want to let vulkan know that
     VkCommandBufferBeginInfo cmdBeginInfo = vkinit::command_buffer_begin_info(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
 
     VK_CHECK(vkBeginCommandBuffer(cmd, &cmdBeginInfo));
-
     function(cmd);
-
     VK_CHECK(vkEndCommandBuffer(cmd));
 
     VkCommandBufferSubmitInfo cmdinfo = vkinit::command_buffer_submit_info(cmd);
     VkSubmitInfo2 submit = vkinit::submit_info(&cmdinfo, nullptr, nullptr);
 
-    // submit command buffer to the queue and execute it.
-    //  _renderFence will now block until the graphic commands finish execution
     VK_CHECK(vkQueueSubmit2(_graphicsQueue, 1, &submit, _immFence));
-
     VK_CHECK(vkWaitForFences(_device, 1, &_immFence, true, 9999999999));
 }
 
@@ -386,62 +384,65 @@ void ResiduaEngine::init_vulkan()
 {
     vkb::InstanceBuilder builder;
 
-    // make the vulkan instance, with basic debug features
     auto inst_ret = builder.set_app_name("Residua")
                         .request_validation_layers(bUseValidationLayers)
                         .use_default_debug_messenger()
-                        .require_api_version(1, 3, 0)
+                        .require_api_version(1, 4, 0)
                         .build();
+    if (!inst_ret) {
+        fmt::print("Failed to create Vulkan 1.4 instance: {}\n", inst_ret.error().message());
+        abort();
+    }
 
     vkb::Instance vkb_inst = inst_ret.value();
 
-    // grab the instance
-    _instance = vkb_inst.instance;
+    _instance        = vkb_inst.instance;
     _debug_messenger = vkb_inst.debug_messenger;
 
     SDL_Vulkan_CreateSurface(_window, _instance, &_surface);
 
-    VkPhysicalDeviceVulkan13Features features13 {};
-	features13.dynamicRendering = true;
-	features13.synchronization2 = true;
-	features13.maintenance4 = true;
-    features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    VkPhysicalDeviceVulkan13Features features13 { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+    features13.dynamicRendering = true;
+    features13.synchronization2 = true;
+    features13.maintenance4     = true;
 
-   VkPhysicalDeviceVulkan12Features features12 {};
-   features12.bufferDeviceAddress = true;
-   features12.descriptorIndexing = true;
-   features12.descriptorBindingPartiallyBound = true;
-   features12.descriptorBindingVariableDescriptorCount = true;
-   features12.runtimeDescriptorArray = true;
-   features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    VkPhysicalDeviceVulkan12Features features12 { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+    features12.bufferDeviceAddress                      = true;
+    features12.descriptorIndexing                       = true;
+    features12.descriptorBindingPartiallyBound          = true;
+    features12.descriptorBindingVariableDescriptorCount = true;
+    features12.runtimeDescriptorArray                   = true;
 
-
-    // use vkbootstrap to select a gpu.
-    // We want a gpu that can write to the SDL surface and supports vulkan 1.2
+    // select gpu
     vkb::PhysicalDeviceSelector selector { vkb_inst };
-    vkb::PhysicalDevice physicalDevice = selector.set_minimum_version(1, 3).set_required_features_13(features13).set_required_features_12(features12).set_surface(_surface).select().value();
-
-    // create the final vulkan device
+    auto gpu_ret = selector.set_minimum_version(1, 4)
+                       .set_required_features_13(features13)
+                       .set_required_features_12(features12)
+                       .set_surface(_surface)
+                       .select();
+    if (!gpu_ret) {
+        fmt::print("No GPU with Vulkan 1.4 support found: {}\n", gpu_ret.error().message());
+        abort();
+    }
+    vkb::PhysicalDevice physicalDevice = gpu_ret.value();
+    fmt::print("Using GPU: {}\n", physicalDevice.name);
 
     vkb::DeviceBuilder deviceBuilder { physicalDevice };
-
     vkb::Device vkbDevice = deviceBuilder.build().value();
 
-    // Get the VkDevice handle used in the rest of a vulkan application
-    _device = vkbDevice.device;
+    _device    = vkbDevice.device;
     _chosenGPU = physicalDevice.physical_device;
 
-    // use vkbootstrap to get a Graphics queue
-    _graphicsQueue = vkbDevice.get_queue(vkb::QueueType::graphics).value();
-
+    _graphicsQueue       = vkbDevice.get_queue(vkb::QueueType::graphics).value();
     _graphicsQueueFamily = vkbDevice.get_queue_index(vkb::QueueType::graphics).value();
 
     // initialize the memory allocator
     VmaAllocatorCreateInfo allocatorInfo = {};
-    allocatorInfo.physicalDevice = _chosenGPU;
-    allocatorInfo.device = _device;
-    allocatorInfo.instance = _instance;
-    allocatorInfo.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+    allocatorInfo.physicalDevice   = _chosenGPU;
+    allocatorInfo.device           = _device;
+    allocatorInfo.instance         = _instance;
+    allocatorInfo.vulkanApiVersion = VK_API_VERSION_1_4;
+    allocatorInfo.flags            = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
     vmaCreateAllocator(&allocatorInfo, &_allocator);
 }
 
@@ -449,113 +450,84 @@ void ResiduaEngine::init_swapchain()
 {
     create_swapchain(_windowExtent.width, _windowExtent.height);
 
-	//depth image size will match the window
-	VkExtent3D drawImageExtent = {
-		_windowExtent.width,
-		_windowExtent.height,
-		1
-	};
+    VkExtent3D drawImageExtent = { CANVAS_WIDTH, CANVAS_HEIGHT, 1 };
 
-	//hardcoding the draw format to 32 bit float
-	_drawImage.imageFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
-    _drawImage.imageExtent = drawImageExtent;
+    VkImageUsageFlags drawImageUsages {};
+    drawImageUsages |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    drawImageUsages |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    drawImageUsages |= VK_IMAGE_USAGE_STORAGE_BIT;
+    drawImageUsages |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 
-	VkImageUsageFlags drawImageUsages{};
-	drawImageUsages |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-	drawImageUsages |= VK_IMAGE_USAGE_STORAGE_BIT;
-	drawImageUsages |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    _drawImage = create_image(drawImageExtent, VK_FORMAT_R16G16B16A16_SFLOAT, drawImageUsages);
 
-	VkImageCreateInfo rimg_info = vkinit::image_create_info(_drawImage.imageFormat, drawImageUsages, drawImageExtent);
-
-	//for the draw image, we want to allocate it from gpu local memory
-	VmaAllocationCreateInfo rimg_allocinfo = {};
-	rimg_allocinfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-	rimg_allocinfo.requiredFlags = VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-
-	//allocate and create the image
-	vmaCreateImage(_allocator, &rimg_info, &rimg_allocinfo, &_drawImage.image, &_drawImage.allocation, nullptr);
-
-	//build a image-view for the draw image to use for rendering
-	VkImageViewCreateInfo rview_info = vkinit::imageview_create_info(_drawImage.imageFormat, _drawImage.image, VK_IMAGE_ASPECT_COLOR_BIT);
-
-	VK_CHECK(vkCreateImageView(_device, &rview_info, nullptr, &_drawImage.imageView));
-
-	//add to deletion queues
-	_mainDeletionQueue.push_function([=]() {
-		vkDestroyImageView(_device, _drawImage.imageView, nullptr);
-		vmaDestroyImage(_allocator, _drawImage.image, _drawImage.allocation);
-	});
+    _mainDeletionQueue.push_function([=]() { destroy_image(_drawImage); });
 }
-
 
 void ResiduaEngine::create_swapchain(uint32_t width, uint32_t height)
 {
-	vkb::SwapchainBuilder swapchainBuilder{ _chosenGPU,_device,_surface };
+    vkb::SwapchainBuilder swapchainBuilder { _chosenGPU, _device, _surface };
 
-	_swapchainImageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+    _swapchainImageFormat = VK_FORMAT_B8G8R8A8_UNORM;
 
-	vkb::Swapchain vkbSwapchain = swapchainBuilder
-		//.use_default_format_selection()
-		.set_desired_format(VkSurfaceFormatKHR{ .format = _swapchainImageFormat, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR })
-		//use vsync present mode
-		.set_desired_present_mode(VK_PRESENT_MODE_FIFO_KHR)
-		.set_desired_extent(width, height)
-		.add_image_usage_flags(VK_IMAGE_USAGE_TRANSFER_DST_BIT)
-		.build()
-		.value();
+    vkb::Swapchain vkbSwapchain = swapchainBuilder
+        .set_desired_format(VkSurfaceFormatKHR { .format = _swapchainImageFormat, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR })
+        // vsync present mode
+        .set_desired_present_mode(VK_PRESENT_MODE_FIFO_KHR)
+        .set_desired_extent(width, height)
+        .add_image_usage_flags(VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+        .build()
+        .value();
 
-	_swapchainExtent = vkbSwapchain.extent;
-	_swapchain = vkbSwapchain.swapchain;
-	_swapchainImages = vkbSwapchain.get_images().value();
-	_swapchainImageViews = vkbSwapchain.get_image_views().value();
+    _swapchainExtent     = vkbSwapchain.extent;
+    _swapchain           = vkbSwapchain.swapchain;
+    _swapchainImages     = vkbSwapchain.get_images().value();
+    _swapchainImageViews = vkbSwapchain.get_image_views().value();
 
-	VkSemaphoreCreateInfo semInfo = vkinit::semaphore_create_info();
-	_renderSemaphores.resize(_swapchainImages.size());
-	for (auto& sem : _renderSemaphores)
-		VK_CHECK(vkCreateSemaphore(_device, &semInfo, nullptr, &sem));
+    // one render semaphore per swapchain image, so a semaphore is never reused while still being presented
+    VkSemaphoreCreateInfo semInfo = vkinit::semaphore_create_info();
+    _renderSemaphores.resize(_swapchainImages.size());
+    for (auto& sem : _renderSemaphores)
+        VK_CHECK(vkCreateSemaphore(_device, &semInfo, nullptr, &sem));
 }
 
 void ResiduaEngine::destroy_swapchain()
 {
-	vkDestroySwapchainKHR(_device, _swapchain, nullptr);
+    vkDestroySwapchainKHR(_device, _swapchain, nullptr);
 
-	for (auto view : _swapchainImageViews)
-		vkDestroyImageView(_device, view, nullptr);
+    for (auto view : _swapchainImageViews)
+        vkDestroyImageView(_device, view, nullptr);
+    _swapchainImageViews.clear();
 
-	for (auto sem : _renderSemaphores)
-		vkDestroySemaphore(_device, sem, nullptr);
-	_renderSemaphores.clear();
+    for (auto sem : _renderSemaphores)
+        vkDestroySemaphore(_device, sem, nullptr);
+    _renderSemaphores.clear();
 }
 
 void ResiduaEngine::resize_swapchain()
 {
-	vkDeviceWaitIdle(_device);
+    vkDeviceWaitIdle(_device);
 
-	destroy_swapchain();
+    destroy_swapchain();
 
-	int w, h;
-	SDL_GetWindowSize(_window, &w, &h);
-	_windowExtent.width = w;
-	_windowExtent.height = h;
+    int w, h;
+    SDL_GetWindowSize(_window, &w, &h);
+    _windowExtent.width  = w;
+    _windowExtent.height = h;
 
-	create_swapchain(_windowExtent.width, _windowExtent.height);
+    create_swapchain(_windowExtent.width, _windowExtent.height);
 
-	resize_requested = false;
+    resize_requested = false;
 }
 
 void ResiduaEngine::init_commands()
 {
-    // create a command pool for commands submitted to the graphics queue.
-    // we also want the pool to allow for resetting of individual command buffers
+    // TODO: eval
     VkCommandPoolCreateInfo commandPoolInfo = vkinit::command_pool_create_info(_graphicsQueueFamily, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT);
 
     for (int i = 0; i < FRAME_OVERLAP; i++) {
-
         VK_CHECK(vkCreateCommandPool(_device, &commandPoolInfo, nullptr, &_frames[i]._commandPool));
 
-        // allocate the default command buffer that we will use for rendering
         VkCommandBufferAllocateInfo cmdAllocInfo = vkinit::command_buffer_allocate_info(_frames[i]._commandPool, 1);
-
         VK_CHECK(vkAllocateCommandBuffers(_device, &cmdAllocInfo, &_frames[i]._mainCommandBuffer));
 
         _mainDeletionQueue.push_function([=]() { vkDestroyCommandPool(_device, _frames[i]._commandPool, nullptr); });
@@ -563,9 +535,7 @@ void ResiduaEngine::init_commands()
 
     VK_CHECK(vkCreateCommandPool(_device, &commandPoolInfo, nullptr, &_immCommandPool));
 
-    // allocate the default command buffer that we will use for rendering
     VkCommandBufferAllocateInfo cmdAllocInfo = vkinit::command_buffer_allocate_info(_immCommandPool, 1);
-
     VK_CHECK(vkAllocateCommandBuffers(_device, &cmdAllocInfo, &_immCommandBuffer));
 
     _mainDeletionQueue.push_function([=]() { vkDestroyCommandPool(_device, _immCommandPool, nullptr); });
@@ -573,22 +543,16 @@ void ResiduaEngine::init_commands()
 
 void ResiduaEngine::init_sync_structures()
 {
-    // create syncronization structures
-    // one fence to control when the gpu has finished rendering the frame,
-    // and 2 semaphores to syncronize rendering with swapchain
-    // we want the fence to start signalled so we can wait on it on the first
-    // frame
+    // the fences start signalled so we can wait on them on the first frame
     VkFenceCreateInfo fenceCreateInfo = vkinit::fence_create_info(VK_FENCE_CREATE_SIGNALED_BIT);
     VK_CHECK(vkCreateFence(_device, &fenceCreateInfo, nullptr, &_immFence));
 
     _mainDeletionQueue.push_function([=]() { vkDestroyFence(_device, _immFence, nullptr); });
 
     for (int i = 0; i < FRAME_OVERLAP; i++) {
-
         VK_CHECK(vkCreateFence(_device, &fenceCreateInfo, nullptr, &_frames[i]._renderFence));
 
         VkSemaphoreCreateInfo semaphoreCreateInfo = vkinit::semaphore_create_info();
-
         VK_CHECK(vkCreateSemaphore(_device, &semaphoreCreateInfo, nullptr, &_frames[i]._swapchainSemaphore));
 
         _mainDeletionQueue.push_function([=]() {
@@ -598,11 +562,40 @@ void ResiduaEngine::init_sync_structures()
     }
 }
 
+void ResiduaEngine::init_descriptors()
+{
+    std::vector<DescriptorAllocatorGrowable::PoolSizeRatio> global_sizes = {
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  4 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 },
+    };
+    _globalDescriptorAllocator.init(_device, 16, global_sizes);
+    _mainDeletionQueue.push_function([&]() { _globalDescriptorAllocator.destroy_pools(_device); });
+
+    for (int i = 0; i < FRAME_OVERLAP; i++) {
+        std::vector<DescriptorAllocatorGrowable::PoolSizeRatio> frame_sizes = {
+            { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3 },
+            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 },
+            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3 },
+            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 },
+        };
+
+        _frames[i]._frameDescriptors = DescriptorAllocatorGrowable {};
+        _frames[i]._frameDescriptors.init(_device, 1000, frame_sizes);
+        _mainDeletionQueue.push_function([&, i]() { _frames[i]._frameDescriptors.destroy_pools(_device); });
+    }
+}
+
+void ResiduaEngine::init_sprites()
+{
+    sprites.init(*this);
+    _mainDeletionQueue.push_function([&]() { sprites.cleanup(); });
+}
+
 void ResiduaEngine::init_imgui()
 {
-    // 1: create descriptor pool for IMGUI
-    //  the size of the pool is very oversize, but it's copied from imgui demo
-    //  itself.
+    // descriptor pool for imgui. very oversized, copied from the imgui demo
     VkDescriptorPoolSize pool_sizes[] = { { VK_DESCRIPTOR_TYPE_SAMPLER, 1000 },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1000 },
         { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1000 },
@@ -616,67 +609,42 @@ void ResiduaEngine::init_imgui()
         { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1000 } };
 
     VkDescriptorPoolCreateInfo pool_info = {};
-    pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    pool_info.maxSets = 1000;
+    pool_info.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool_info.flags         = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    pool_info.maxSets       = 1000;
     pool_info.poolSizeCount = (uint32_t)std::size(pool_sizes);
-    pool_info.pPoolSizes = pool_sizes;
+    pool_info.pPoolSizes    = pool_sizes;
 
     VkDescriptorPool imguiPool;
     VK_CHECK(vkCreateDescriptorPool(_device, &pool_info, nullptr, &imguiPool));
 
-    // 2: initialize imgui library
+    ImGui::CreateContext();
+    ImGui_ImplSDL2_InitForVulkan(_window);
 
-	// this initializes the core structures of imgui
-	ImGui::CreateContext();
+    ImGui_ImplVulkan_InitInfo init_info = {};
+    init_info.Instance            = _instance;
+    init_info.PhysicalDevice      = _chosenGPU;
+    init_info.Device              = _device;
+    init_info.Queue               = _graphicsQueue;
+    init_info.DescriptorPool      = imguiPool;
+    init_info.MinImageCount       = 3;
+    init_info.ImageCount          = 3;
+    init_info.UseDynamicRendering = true;
 
-	// this initializes imgui for SDL
-	ImGui_ImplSDL2_InitForVulkan(_window);
+    // dynamic rendering parameters for imgui to use
+    init_info.PipelineRenderingCreateInfo = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
+    init_info.PipelineRenderingCreateInfo.colorAttachmentCount    = 1;
+    init_info.PipelineRenderingCreateInfo.pColorAttachmentFormats = &_swapchainImageFormat;
 
-	// this initializes imgui for Vulkan
-	ImGui_ImplVulkan_InitInfo init_info = {};
-	init_info.Instance = _instance;
-	init_info.PhysicalDevice = _chosenGPU;
-	init_info.Device = _device;
-	init_info.Queue = _graphicsQueue;
-	init_info.DescriptorPool = imguiPool;
-	init_info.MinImageCount = 3;
-	init_info.ImageCount = 3;
-	init_info.UseDynamicRendering = true;
+    init_info.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
 
-	//dynamic rendering parameters for imgui to use
-	init_info.PipelineRenderingCreateInfo = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
-	init_info.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
-	init_info.PipelineRenderingCreateInfo.pColorAttachmentFormats = &_swapchainImageFormat;
+    ImGui_ImplVulkan_Init(&init_info);
+    ImGui_ImplVulkan_CreateFontsTexture();
 
-
-	init_info.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
-
-	ImGui_ImplVulkan_Init(&init_info);
-
-	ImGui_ImplVulkan_CreateFontsTexture();
-
-	// add the destroy the imgui created structures
-	_mainDeletionQueue.push_function([=]() {
-		ImGui_ImplVulkan_Shutdown();
-		vkDestroyDescriptorPool(_device, imguiPool, nullptr);
-		});
-}
-
-void ResiduaEngine::init_descriptors()
-{
-    for (int i = 0; i < FRAME_OVERLAP; i++) {
-        std::vector<DescriptorAllocatorGrowable::PoolSizeRatio> frame_sizes = {
-            { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3 },
-            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 },
-            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3 },
-            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 },
-        };
-
-        _frames[i]._frameDescriptors = DescriptorAllocatorGrowable{};
-        _frames[i]._frameDescriptors.init(_device, 1000, frame_sizes);
-        _mainDeletionQueue.push_function([&, i]() {
-            _frames[i]._frameDescriptors.destroy_pools(_device);
-            });
-    }
+    _mainDeletionQueue.push_function([=]() {
+        ImGui_ImplVulkan_Shutdown();
+        ImGui_ImplSDL2_Shutdown();
+        ImGui::DestroyContext();
+        vkDestroyDescriptorPool(_device, imguiPool, nullptr);
+    });
 }

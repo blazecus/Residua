@@ -1,31 +1,15 @@
 #pragma once
 
+#include "pixel_grid.h"
 #include <glm/glm.hpp>
 #include <vector>
-#include <cstdint>
-#include "body_image.h"
 
-std::vector<glm::vec2> marching_squares(
-    uint32_t                      width,
-    uint32_t                      height,
-    const std::vector<glm::vec4>& img,
-    float                         threshold = 0.5f
-);
+using Polygon = std::vector<glm::vec2>;
 
-std::vector<glm::vec2> douglas_peucker(
-    const std::vector<glm::vec2>& contour,
-    float                         epsilon
-);
+// Turns a pixel grid into convex polygons for collision
+std::vector<Polygon> generate_convex_shapes(const PixelGrid& grid, int max_vertices, float simplify_epsilon = 0.5f);
 
-std::vector<std::vector<glm::vec2>> stitch_contours(
-    const std::vector<glm::vec2>& segments
-);
-
-std::vector<glm::vec2> generate_shape(
-    uint32_t                  width,
-    uint32_t                  height,
-    const std::vector<glm::vec4>& img,
-    float                     threshold = 0.5f,
-    float                     epsilon   = 0.5f
-);
-
+std::vector<glm::vec2> marching_squares(const PixelGrid& grid);         
+std::vector<Polygon>   stitch_contours(const std::vector<glm::vec2>& segments);
+Polygon                douglas_peucker(const Polygon& contour, float epsilon);
+std::vector<Polygon>   convex_decompose(const Polygon& outline, int max_vertices);

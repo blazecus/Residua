@@ -1,16 +1,26 @@
 #include <src/game/game.h>
-#include <src/game/debug_draw.h>
 #include <imgui.h>
-#include <glm/gtx/rotate_vector.hpp>
+#include <algorithm>
+#include <cmath>
+#include <tuple>
 #include <tracy/Tracy.hpp>
-#include <tracy/TracyC.h>
 
 void Game::SDL_setup() {
+    SDL_SetMainReady();
     SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER);
 
     SDL_WindowFlags window_flags = (SDL_WindowFlags)(SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
 
-    _window = SDL_CreateWindow("Residua", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+    // fit window
+    float fit = std::min(float(settings.window_width) / CANVAS_WIDTH, float(settings.window_height) / CANVAS_HEIGHT);
+    SDL_Rect usable;
+    if (SDL_GetDisplayUsableBounds(0, &usable) == 0)
+        fit = std::min({ fit, usable.w * 0.95f / CANVAS_WIDTH, usable.h * 0.90f / CANVAS_HEIGHT });
+    uint32_t scale = std::max(uint32_t(fit), 1u);
+    settings.window_width  = CANVAS_WIDTH  * scale;
+    settings.window_height = CANVAS_HEIGHT * scale;
+
+    _window = SDL_CreateWindow("Residua", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         settings.window_width, settings.window_height, window_flags);
 
     int32_t cursorData[2] = {0, 0};
@@ -19,24 +29,17 @@ void Game::SDL_setup() {
 }
 
 void Game::init() {
+    settings = GameSettings::load();
+
     SDL_setup();
 
     client.init();
 
     engine.init({ settings.window_width, settings.window_height }, _window);
+    engine.ui_callback = [this]() { draw_ui(); };
 
-    ball_image = load_body_image("../assets/physics/boom.png");
-    cshape     = load_body_image("../assets/physics/slope.png");
-    star       = load_body_image("../assets/physics/star.png");
-
-    physics_engine.init(&engine);
-    engine.physics_engine = &physics_engine;
-
-    scene_manager.init(&physics_engine, &engine, &ball_image, &cshape, &star);
-    ui_manager.init(&scene_manager, &physics_engine, &engine);
-    engine.ui_callback = [this]() { ui_manager.draw(); };
-
-    scene_manager.load(3); 
+    physics.init(engine.sprites);
+    load_test_scene();
 
     lastFrame = std::chrono::system_clock::now();
 }
@@ -48,20 +51,7 @@ void Game::run() {
 
     while (!bQuit) {
 
-        auto screen_mouse = [&]() -> glm::vec2 {
-            int mx, my;
-            SDL_GetMouseState(&mx, &my);
-            return {
-                mx * float(PHYSICS_WIDTH)  / float(engine._windowExtent.width),
-                my * float(PHYSICS_HEIGHT) / float(engine._windowExtent.height)
-            };
-        };
-        auto physics_mouse = [&]() -> glm::vec2 {
-            return screen_mouse() + scene_manager.camera_offset;
-        };
-
         client.resetInput();
-        TracyCZoneN(poll_zone, "Poll events", true);
         while (SDL_PollEvent(&e) != 0) {
             if (e.type == SDL_QUIT)
                 bQuit = true;
@@ -71,74 +61,15 @@ void Game::run() {
                 if (e.window.event == SDL_WINDOWEVENT_RESTORED)  freeze_rendering = false;
             }
 
-            if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT
-                    && !ImGui::GetIO().WantCaptureMouse) {
-                glm::vec2 mpos = physics_mouse();
-                if (auto hit = physics_engine.body_at(mpos)) {
-                    auto& body = physics_engine.world.bodies[*hit];
-                    if (body.inv_mass > 0.f) {
-                        JointDef def;
-                        def.type          = JointType::Target;
-                        def.body_a        = *hit;
-                        def.anchor_a      = glm::rotate(mpos - glm::vec2(body.position), -body.position.z);
-                        def.target        = mpos;
-                        def.hertz         = 3.f;
-                        def.damping_ratio = 0.7f;
-                        drag_joint = physics_engine.add_joint(def);
-                    }
-                }
-            }
-
-            if (e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_LEFT) {
-                physics_engine.remove_joint(drag_joint);
-                drag_joint = {};
-            }
-
             engine.process_renderer_input(e);
             client.processSDLEvent(e);
         }
-        TracyCZoneEnd(poll_zone);
 
-        // Keep drag target in sync with mouse (the joint goes away with its body)
-        physics_engine.set_joint_target(drag_joint, physics_mouse());
-
-        auto input = client.inputManager.getInputs();
-
-        DebugDraw::get().clear();
         client.update();
-        scene_manager.apply_inputs(input, physics_mouse());
-        scene_manager.update(delta);
 
-        // Destroy sprite pixels under the cursor while right mouse button is held.
-        if (!ImGui::GetIO().WantCaptureMouse) {
-            int mx, my;
-            if (SDL_GetMouseState(&mx, &my) & SDL_BUTTON(SDL_BUTTON_RIGHT)) {
-                physics_engine.destroy_pixels_in_radius(physics_mouse(), 2.f);
-            }
-        }
-        physics_engine.fracture_dirty_bodies();
-
-        if (SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_P] && lastSpawn > 5) {
-            scene_manager.spawn_body(ball_image, physics_mouse());
-            lastSpawn = 0;
-        }
-
-        if (SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_L] && lastSpawn > 5) {
-            scene_manager.spawn_body(cshape, physics_mouse());
-            lastSpawn = 0;
-        }
-
-        // if (input.blou(InputManager::InputType::INSPECT)) {
-        //     if (auto hit = physics_engine.body_at(physics_mouse())) {
-        //         if (physics_engine.world.bodies[*hit].inv_mass > 0.f)
-        //             physics_engine.remove_body(*hit);
-        //     }
-        // }
-
-        lastSpawn++;
-
-        physics_engine.camera_offset                    = scene_manager.camera_offset;
-        physics_engine.particle_sim.camera_offset       = scene_manager.camera_offset;
+        update_test_input();
+        physics.step(delta);
+        physics.draw(engine.sprites);
 
         if (!freeze_rendering) {
             engine._dt = delta;
@@ -147,12 +78,9 @@ void Game::run() {
 
         std::chrono::microseconds elapsed{ 0 };
         auto end = std::chrono::system_clock::now();
-        {
-            ZoneScopedN("Frame limiter");
-            while (fpsLimit && elapsed < frameTime) {
-                elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - lastFrame);
-                end = std::chrono::system_clock::now();
-            }
+        while (fpsLimit && elapsed < frameTime) {
+            elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - lastFrame);
+            end = std::chrono::system_clock::now();
         }
 
         lastFrame = end;
@@ -161,6 +89,75 @@ void Game::run() {
 }
 
 void Game::end() {
-    SDL_FreeCursor(cursor);
+    physics.cleanup();
+    engine.cleanup();
     SDL_DestroyWindow(_window);
+    SDL_Quit();
+}
+
+void Game::draw_ui() {
+    SpriteRenderer& sprites = engine.sprites;
+    ImGui::Begin("Renderer");
+    ImGui::Text("Frame time: %.2f ms", engine.stats.frametime);
+    ImGui::Text("Sprites drawn: %u", sprites.drawn_last_frame());
+    ImGui::Checkbox("FPS limit", &fpsLimit);
+    ImGui::DragFloat2("Camera", &sprites.camera.x, 1.f);
+    ImGui::Checkbox("Gap fill", &sprites.gap_fill);
+    ImGui::ColorEdit3("Clear color", &engine.clear_color.x);
+    ImGui::End();
+
+    ImGui::Begin("Physics");
+    ImGui::Text("Bodies: %zu", physics.bodies().size());
+    ImGui::Text("Right mouse: erase pixels   P: drop a star   R: reset");
+    ImGui::SliderFloat("Erase radius", &erase_radius, 1.f, 20.f);
+    ImGui::DragFloat2("Gravity", &physics.gravity.x, 1.f);
+    ImGui::SliderInt("Substeps", &physics.substeps, 1, 8);
+    ImGui::End();
+}
+
+void Game::load_test_scene() {
+    physics.clear();
+
+    PixelBodyDesc ground;
+    ground.type     = b2_staticBody;
+    ground.position = { CANVAS_WIDTH * 0.5f, CANVAS_HEIGHT - 97.f * 0.5f };
+    ground.layer    = 0;
+    physics.create("../assets/physics/terrain_hill.png", ground);
+
+    PixelBodyDesc prop;
+    for (auto [path, x, y] : { std::tuple { "../assets/physics/chair.png", 140.f, 60.f },
+                               std::tuple { "../assets/physics/star.png",  240.f, 30.f },
+                               std::tuple { "../assets/physics/boom.png",  340.f, 50.f } }) {
+        prop.position = { x, y };
+        physics.create(path, prop);
+    }
+}
+
+glm::vec2 Game::mouse_world() const {
+    int mx, my;
+    SDL_GetMouseState(&mx, &my);
+    return engine.window_to_canvas({ float(mx), float(my) }) + engine.sprites.camera;
+}
+
+void Game::update_test_input() {
+    bool mouse_free = !ImGui::GetIO().WantCaptureMouse;
+    bool keys_free  = !ImGui::GetIO().WantCaptureKeyboard;
+    const Uint8* keys = SDL_GetKeyboardState(nullptr);
+
+    static bool p_was_down = false, r_was_down = false;
+    bool p_down = keys_free && keys[SDL_SCANCODE_P];
+    bool r_down = keys_free && keys[SDL_SCANCODE_R];
+
+    if (mouse_free && (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON(SDL_BUTTON_RIGHT)))
+        physics.erase_circle(mouse_world(), erase_radius);
+
+    if (p_down && !p_was_down) {
+        PixelBodyDesc star;
+        star.position = mouse_world();
+        physics.create("../assets/physics/star.png", star);
+    }
+    if (r_down && !r_was_down) load_test_scene();
+
+    p_was_down = p_down;
+    r_was_down = r_down;
 }

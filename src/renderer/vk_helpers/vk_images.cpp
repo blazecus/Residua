@@ -34,14 +34,21 @@ void vkutil::transition_image(VkCommandBuffer cmd, VkImage image, VkImageLayout 
 //> copyimg
 void vkutil::copy_image_to_image(VkCommandBuffer cmd, VkImage source, VkImage destination, VkExtent2D srcSize, VkExtent2D dstSize)
 {
+	copy_image_to_image(cmd, source, destination, srcSize, VkRect2D { { 0, 0 }, dstSize });
+}
+
+void vkutil::copy_image_to_image(VkCommandBuffer cmd, VkImage source, VkImage destination, VkExtent2D srcSize, VkRect2D dstRect)
+{
 	VkImageBlit2 blitRegion{ .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2, .pNext = nullptr };
 
 	blitRegion.srcOffsets[1].x = srcSize.width;
 	blitRegion.srcOffsets[1].y = srcSize.height;
 	blitRegion.srcOffsets[1].z = 1;
 
-	blitRegion.dstOffsets[1].x = dstSize.width;
-	blitRegion.dstOffsets[1].y = dstSize.height;
+	blitRegion.dstOffsets[0].x = dstRect.offset.x;
+	blitRegion.dstOffsets[0].y = dstRect.offset.y;
+	blitRegion.dstOffsets[1].x = dstRect.offset.x + int32_t(dstRect.extent.width);
+	blitRegion.dstOffsets[1].y = dstRect.offset.y + int32_t(dstRect.extent.height);
 	blitRegion.dstOffsets[1].z = 1;
 
 	blitRegion.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;

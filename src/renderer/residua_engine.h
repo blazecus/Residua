@@ -7,19 +7,19 @@
 #include <unordered_map>
 #include <vector>
 
-#define SDL_MAIN_HANDLED
+#define SDL_MAIN_HANDLED 
 #include <SDL.h>
 #include <SDL_vulkan.h>
 
-#include "vk_types.h"
-#include "vk_images.h"
-#include "vk_initializers.h"
-#include "vk_descriptors.h"
-#include "vk_pipelines.h"
-
-#include "../physics/physics_engine.h"
+#include "vk_helpers/vk_types.h"
+#include "vk_helpers/vk_images.h"
+#include "vk_helpers/vk_initializers.h"
+#include "vk_helpers/vk_descriptors.h"
+#include "vk_helpers/vk_pipelines.h"
+#include "sprite_renderer.h"
 
 #include <vk_mem_alloc.h>
+#include <glm/vec4.hpp>
 #include <chrono>
 
 struct DeletionQueue {
@@ -32,24 +32,21 @@ struct DeletionQueue {
 
     void flush()
     {
-        // reverse iterate the deletion queue to execute all the functions
         for (auto it = deletors.rbegin(); it != deletors.rend(); it++) {
-            (*it)(); // call functors
+            (*it)();
         }
-
         deletors.clear();
     }
 };
 
-
 struct FrameData {
     VkSemaphore _swapchainSemaphore;
-    VkFence _renderFence;
+    VkFence     _renderFence;
 
     DescriptorAllocatorGrowable _frameDescriptors;
-    DeletionQueue _deletionQueue;
+    DeletionQueue               _deletionQueue;
 
-    VkCommandPool _commandPool;
+    VkCommandPool   _commandPool;
     VkCommandBuffer _mainCommandBuffer;
 };
 
@@ -59,29 +56,38 @@ struct EngineStats {
     float frametime;
 };
 
+// pixel grid size
+static constexpr uint32_t CANVAS_WIDTH  = 480;
+static constexpr uint32_t CANVAS_HEIGHT = 270;
+
+struct CanvasViewport {
+    VkRect2D rect  { { 0, 0 }, { CANVAS_WIDTH, CANVAS_HEIGHT } }; 
+    float    scale { 1.f };                                      
+};
+
 class ResiduaEngine {
 public:
     bool _isInitialized { false };
-    int _frameNumber { 0 };
+    int  _frameNumber   { 0 };
 
-    VkExtent2D _windowExtent { 1700, 900 };
-    struct SDL_Window* _window { nullptr };
+    VkExtent2D         _windowExtent { 1700, 900 };
+    struct SDL_Window* _window       { nullptr };
 
-    VkInstance _instance;
+    VkInstance               _instance;
     VkDebugUtilsMessengerEXT _debug_messenger;
-    VkPhysicalDevice _chosenGPU;
-    VkDevice _device;
+    VkPhysicalDevice         _chosenGPU;
+    VkDevice                 _device;
 
-    VkQueue _graphicsQueue;
+    VkQueue  _graphicsQueue;
     uint32_t _graphicsQueueFamily;
 
     FrameData _frames[FRAME_OVERLAP];
 
-    VkSurfaceKHR _surface;
+    VkSurfaceKHR   _surface;
     VkSwapchainKHR _swapchain;
-    VkFormat _swapchainImageFormat;
-    VkExtent2D _swapchainExtent;
-    VkExtent2D _drawExtent;
+    VkFormat       _swapchainImageFormat;
+    VkExtent2D     _swapchainExtent;
+    VkExtent2D     _drawExtent;
 
     std::vector<VkImage>     _swapchainImages;
     std::vector<VkImageView> _swapchainImageViews;
@@ -89,36 +95,38 @@ public:
 
     DeletionQueue _mainDeletionQueue;
 
-    VmaAllocator _allocator; // vma lib allocator
+    VmaAllocator _allocator;
 
-    // draw resources
     AllocatedImage _drawImage;
+    CanvasViewport _canvasViewport;
+    glm::vec4 clear_color { 0.08f, 0.09f, 0.12f, 0.f };
 
-    // immediate submit structures
-    VkFence _immFence;
+    DescriptorAllocatorGrowable _globalDescriptorAllocator;
+
+    SpriteRenderer sprites;
+
+    // vk submit structures
+    VkFence         _immFence;
     VkCommandBuffer _immCommandBuffer;
-    VkCommandPool _immCommandPool;
+    VkCommandPool   _immCommandPool;
 
     EngineStats stats;
 
-    // singleton style getter.multiple engines is not supported
+    // get engine singleton
     static ResiduaEngine& Get();
 
-    // initializes everything in the engine
-    void init(
-     VkExtent2D windowExtent,
-     struct SDL_Window* window
-    );
+    void init(VkExtent2D windowExtent, struct SDL_Window* window);
 
-    // shuts down the engine
     void cleanup();
 
-    // draw loop
     void draw();
     void draw_main(VkCommandBuffer cmd);
     void draw_imgui(VkCommandBuffer cmd, VkImageView targetImageView);
 
     FrameData& get_current_frame();
+
+    static CanvasViewport canvas_viewport(VkExtent2D screen);
+    glm::vec2 window_to_canvas(glm::vec2 window_pos) const;
 
     AllocatedBuffer create_buffer(size_t allocSize, VkBufferUsageFlags usage, VmaMemoryUsage memoryUsage);
 
@@ -132,9 +140,9 @@ public:
 
     bool resize_requested { false };
 
-    PhysicsEngine*   physics_engine { nullptr };
     float _dt { 0.007f };
     std::function<void()> ui_callback;
+    std::function<void(VkCommandBuffer)> compute_callback;
     bool freeze_rendering { false };
 
     void process_renderer_input(SDL_Event& e);
@@ -143,20 +151,13 @@ public:
 
 private:
     void init_vulkan();
-
     void init_swapchain();
-
     void create_swapchain(uint32_t width, uint32_t height);
-
     void resize_swapchain();
-
     void destroy_swapchain();
-
     void init_commands();
-
     void init_descriptors();
-
+    void init_sprites();
     void init_sync_structures();
-
     void init_imgui();
 };
