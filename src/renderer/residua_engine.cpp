@@ -84,6 +84,7 @@ void ResiduaEngine::draw_main(VkCommandBuffer cmd)
     VkDependencyInfo dep { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &barrier };
     vkCmdPipelineBarrier2(cmd, &dep);
 
+    if (physics) bodies.draw(*physics, sprites);
     sprites.record(cmd, _drawImage);
 
     if (compute_callback) compute_callback(cmd);

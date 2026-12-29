@@ -55,6 +55,8 @@ add_executable(Residua
   src/renderer/vk_helpers/vk_descriptors.h
   src/renderer/sprite_renderer.cpp
   src/renderer/sprite_renderer.h
+  src/renderer/body_renderer.cpp
+  src/renderer/body_renderer.h
   src/game/game.cpp
   src/game/game.h
   src/game/client.cpp
@@ -68,6 +70,8 @@ add_executable(Residua
   src/physics/pixel_grid.h
   src/physics/shape_gen.cpp
   src/physics/shape_gen.h
+  src/physics/character/muscle.cpp
+  src/physics/character/muscle.h
 )
 
 set_property(TARGET Residua PROPERTY CXX_STANDARD 20)

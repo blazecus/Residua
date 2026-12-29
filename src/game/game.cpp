@@ -38,7 +38,8 @@ void Game::init() {
     engine.init({ settings.window_width, settings.window_height }, _window);
     engine.ui_callback = [this]() { draw_ui(); };
 
-    physics.init(engine.sprites);
+    physics.init();
+    engine.physics = &physics;
     load_test_scene();
 
     lastFrame = std::chrono::system_clock::now();
@@ -69,7 +70,6 @@ void Game::run() {
 
         update_test_input();
         physics.step(delta);
-        physics.draw(engine.sprites);
 
         if (!freeze_rendering) {
             engine._dt = delta;

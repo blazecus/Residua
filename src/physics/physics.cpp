@@ -1,12 +1,10 @@
 #include "physics.h"
-#include "shape_gen.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <execution>
 #include <tracy/Tracy.hpp>
-
-// ── PixelBody ─────────────────────────────────────────────────────────────────
 
 glm::ivec2 PixelBody::world_to_pixel(glm::vec2 world) const
 {
@@ -22,7 +20,7 @@ glm::vec2 PixelBody::pixel_to_world(glm::ivec2 pixel) const
 void PixelBody::set_pixel(glm::ivec2 pixel, glm::vec4 color)
 {
     if (!grid.in_bounds(pixel)) return;
-    grid.at(pixel) = color;
+    grid.at(pixel) = color.a >= PixelGrid::SOLID_ALPHA ? color : glm::vec4(0.f);
     is_dirty = true;
 }
 
@@ -47,10 +45,8 @@ int PixelBody::erase_circle(glm::vec2 world_center, float radius)
     return removed;
 }
 
-void Physics::init(SpriteRenderer& sprite_renderer, float pixels_per_meter)
+void Physics::init(float pixels_per_meter)
 {
-    sprites = &sprite_renderer;
-
     b2SetLengthUnitsPerMeter(pixels_per_meter);
 
     b2WorldDef def = b2DefaultWorldDef();
@@ -70,109 +66,179 @@ void Physics::clear()
     for (auto& pb : pixel_bodies)
         if (pb->body.valid()) b2DestroyBody(pb->body.id);
     pixel_bodies.clear();
+    any_removed = false;
 }
 
 void Physics::step(float dt)
 {
     ZoneScoped;
     rebuild_dirty();
+    flush_removed();
     b2World_SetGravity(world_id, to_b2(gravity));
     { ZoneScopedN("b2World_Step"); b2World_Step(world_id, dt, substeps); }
 }
 
-PixelBody* Physics::create(PixelGrid grid, const PixelBodyDesc& desc)
+PixelBody* Physics::add_body(PixelGrid grid, const PixelBodyDesc& desc)
 {
     auto pb  = std::make_unique<PixelBody>();
     pb->grid = std::move(grid);
+    pb->grid.clear_faint();
     pb->desc = desc;
+    pb->id   = ++last_id;
 
     b2BodyDef def = b2DefaultBodyDef();
     def.type      = desc.type;
     def.position  = to_pos(desc.position);
     def.rotation  = b2MakeRot(desc.angle);
-    def.userData  = pb.get();
+    def.userData  = pb.get(); 
     pb->body.id   = b2CreateBody(world_id, &def);
 
-    pb->sprite = sprites->create(pb->grid.width, pb->grid.height, pb->grid.pixels.data());
-
-    // initially split every island
-    pb->is_dirty = true;
+    pb->list_index = pixel_bodies.size();
     PixelBody* raw = pb.get();
     pixel_bodies.push_back(std::move(pb));
     return raw;
 }
 
-PixelBody* Physics::create(const std::string& png_path, const PixelBodyDesc& desc)
+Body Physics::create(PixelGrid grid, const PixelBodyDesc& desc)
+{
+    PixelBody* pb = add_body(std::move(grid), desc);
+    pb->is_dirty = true;
+    return pb->body;
+}
+
+Body Physics::create(const std::string& png_path, const PixelBodyDesc& desc)
 {
     PixelGrid grid = PixelGrid::load(png_path);
-    if (grid.pixels.empty()) return nullptr;
+    if (grid.pixels.empty()) return {};
     return create(std::move(grid), desc);
 }
 
-void Physics::destroy(PixelBody* body)
+PixelBody* Physics::get(Body body) const
 {
-    auto it = std::find_if(pixel_bodies.begin(), pixel_bodies.end(),
-                           [&](const auto& pb) { return pb.get() == body; });
-    if (it == pixel_bodies.end()) return;
-    if ((*it)->body.valid()) b2DestroyBody((*it)->body.id);
-    pixel_bodies.erase(it);
+    if (!body.valid()) return nullptr;
+    auto* pb = static_cast<PixelBody*>(b2Body_GetUserData(body.id));
+    return pb && !pb->is_removed ? pb : nullptr;
+}
+
+void Physics::destroy(Body body)
+{
+    PixelBody* pb = get(body);
+    if (!pb) return;
+    pb->is_removed = true;
+    any_removed    = true;
+    b2Body_Disable(body.id);  
+}
+
+void Physics::flush_removed()
+{
+    if (!any_removed) return;
+    ZoneScoped;
+    for (size_t i = 0; i < pixel_bodies.size();) {
+        if (!pixel_bodies[i]->is_removed) { i++; continue; }
+
+        if (pixel_bodies[i]->body.valid()) b2DestroyBody(pixel_bodies[i]->body.id);
+
+        // swap-remove: the last body moves into this slot
+        if (i + 1 != pixel_bodies.size()) {
+            pixel_bodies[i] = std::move(pixel_bodies.back());
+            pixel_bodies[i]->list_index = i;
+        }
+        pixel_bodies.pop_back();
+    }
+    any_removed = false;
 }
 
 void Physics::rebuild_dirty()
 {
     ZoneScoped;
-    for (size_t i = 0; i < pixel_bodies.size(); i++)
-        if (pixel_bodies[i]->is_dirty) rebuild(*pixel_bodies[i]);
-    remove_dead();
+
+    // create jobs
+    jobs.clear();
+    for (auto& pb : pixel_bodies)
+        if (pb->is_dirty && !pb->is_removed) {
+            pb->is_dirty = false;
+            jobs.push_back({ pb.get() });
+        }
+    if (jobs.empty()) return;
+
+    {
+        ZoneScopedN("Compute rebuilds");
+        if (parallel_rebuild && jobs.size() > 1)
+            // parallelized rebuild
+            std::for_each(std::execution::par, jobs.begin(), jobs.end(), [this](RebuildJob& job) { compute_rebuild(job); });
+        else
+            for (RebuildJob& job : jobs) compute_rebuild(job);
+    }
+
+    // apply to box2d
+    {
+        ZoneScopedN("Apply rebuilds");
+        for (RebuildJob& job : jobs) apply_rebuild(job);
+    }
 }
 
-void Physics::rebuild(PixelBody& pb)
+Physics::ShapeData Physics::make_shape(const PixelGrid& grid, float density) const
 {
-    pb.is_dirty = false;
+    ShapeData s;
+    s.polygons = generate_convex_shapes(grid, B2_MAX_POLYGON_VERTICES, simplify_epsilon);
+    s.mass     = compute_mass(grid, density);
+    return s;
+}
+
+void Physics::compute_rebuild(RebuildJob& job) const
+{
+    ZoneScoped;
+    PixelBody& pb = *job.pb;
 
     std::vector<PixelIsland> islands = find_islands(pb.grid);
-
-    // nothing solid left: the body goes away 
-    if (islands.empty()) {
-        b2DestroyBody(pb.body.id);
-        pb.body.id = b2_nullBodyId;
-        return;
-    }
+    if (islands.empty()) { job.empty = true; return; }
 
     // islands[0] (the largest) stays in this body; the rest become new bodies or are dropped
     for (size_t i = 1; i < islands.size(); i++) {
         const PixelIsland& island = islands[i];
 
         if (island.pixels.size() >= min_island_pixels) {
-            PixelGrid piece = extract_island(pb.grid, island);
-
-            // place the piece where its pixels already are in the world
-            glm::vec2 piece_center_grid = glm::vec2(island.min + island.max + 1) * 0.5f;
-            PixelBodyDesc desc = pb.desc;
-            desc.position = pb.body.world_point(piece_center_grid - pb.grid.half_size());
-            desc.angle    = pb.body.angle();
-
-            PixelBody* split = create(std::move(piece), desc);
-            build_shapes(*split);
-            split->is_dirty = false;
-
-            // keep the motion it had as part of the parent
-            if (desc.type != b2_staticBody) {
-                split->body.set_velocity(pb.body.velocity_at(split->body.center_of_mass()));
-                split->body.set_angular_velocity(pb.body.angular_velocity());
-            }
+            Piece& piece       = job.pieces.emplace_back();
+            piece.grid         = extract_island(pb.grid, island);
+            piece.center_local = glm::vec2(island.min + island.max + 1) * 0.5f - pb.grid.half_size();
+            piece.shape        = make_shape(piece.grid, pb.desc.density);
         }
-
         for (glm::ivec2 p : island.pixels) pb.grid.at(p) = glm::vec4(0.f);
     }
 
-    build_shapes(pb);
-    sprites->update(pb.sprite, pb.grid.pixels.data());
+    job.shape = make_shape(pb.grid, pb.desc.density);
 }
 
-void Physics::build_shapes(PixelBody& pb)
+void Physics::apply_rebuild(RebuildJob& job)
 {
-    ZoneScoped;
+    PixelBody& pb = *job.pb;
+
+    if (job.empty) {
+        destroy(pb.body);
+        return;
+    }
+
+    // apply position and velocity of pieces
+    for (Piece& piece : job.pieces) {
+        PixelBodyDesc desc = pb.desc;
+        desc.position = pb.body.world_point(piece.center_local);
+        desc.angle    = pb.body.angle();
+
+        PixelBody* split = add_body(std::move(piece.grid), desc);
+        apply_shapes(*split, piece.shape);
+
+        if (desc.type != b2_staticBody) {
+            split->body.set_velocity(pb.body.velocity_at(split->body.center_of_mass()));
+            split->body.set_angular_velocity(pb.body.angular_velocity());
+        }
+    }
+
+    apply_shapes(pb, job.shape);
+    pb.revision++;
+}
+
+void Physics::apply_shapes(PixelBody& pb, const ShapeData& shape)
+{
     b2BodyId id = pb.body.id;
 
     shape_scratch.resize(size_t(b2Body_GetShapeCount(id)));
@@ -183,9 +249,9 @@ void Physics::build_shapes(PixelBody& pb)
     def.material.friction   = pb.desc.friction;
     def.filter.categoryBits = pb.desc.category;
     def.filter.maskBits     = pb.desc.mask;
-    def.updateBodyMass      = false;   // mass comes from the pixels, below
+    def.updateBodyMass      = false; 
 
-    for (const Polygon& piece : generate_convex_shapes(pb.grid, B2_MAX_POLYGON_VERTICES, simplify_epsilon)) {
+    for (const Polygon& piece : shape.polygons) {
         std::array<b2Vec2, B2_MAX_POLYGON_VERTICES> verts;
         int count = std::min(int(piece.size()), B2_MAX_POLYGON_VERTICES);
         for (int k = 0; k < count; k++) verts[k] = to_b2(piece[k]);
@@ -195,26 +261,19 @@ void Physics::build_shapes(PixelBody& pb)
         b2CreatePolygonShape(id, &def, &poly);
     }
 
-    // mass from the solid pixels
-    if (pb.desc.type == b2_dynamicBody) {
-        PixelMass m = compute_mass(pb.grid, pb.desc.density);
-        b2Body_SetMassData(id, { m.mass, to_b2(m.center), m.inertia });
-    }
+    if (pb.desc.type == b2_dynamicBody)
+        b2Body_SetMassData(id, { shape.mass.mass, to_b2(shape.mass.center), shape.mass.inertia });
 }
 
-void Physics::remove_dead()
+Body Physics::body_at(glm::vec2 world) const
 {
-    std::erase_if(pixel_bodies, [](const auto& pb) { return !pb->body.valid(); });
-}
-
-PixelBody* Physics::body_at(glm::vec2 world)
-{
-    struct Query { glm::vec2 point; PixelBody* found; } q { world, nullptr };
+    struct Query { const Physics* physics; glm::vec2 point; Body found; } q { this, world, {} };
 
     auto callback = [](b2ShapeId shape, void* ctx) -> bool {
-        auto* q  = static_cast<Query*>(ctx);
-        auto* pb = static_cast<PixelBody*>(b2Body_GetUserData(b2Shape_GetBody(shape)));
-        if (pb && pb->solid_at(q->point)) { q->found = pb; return false; }   // stop
+        auto*      q  = static_cast<Query*>(ctx);
+        Body       b  { b2Shape_GetBody(shape) };
+        PixelBody* pb = q->physics->get(b);
+        if (pb && pb->solid_at(q->point)) { q->found = b; return false; } 
         return true;
     };
     b2AABB box { to_b2(world - 0.5f), to_b2(world + 0.5f) };
@@ -224,18 +283,18 @@ PixelBody* Physics::body_at(glm::vec2 world)
 
 int Physics::erase_circle(glm::vec2 world_center, float radius, bool include_static)
 {
-    std::vector<PixelBody*> touched;
+    struct Query { const Physics* physics; std::vector<PixelBody*> touched; } q { this, {} };
     auto callback = [](b2ShapeId shape, void* ctx) -> bool {
-        auto* pb = static_cast<PixelBody*>(b2Body_GetUserData(b2Shape_GetBody(shape)));
-        auto* list = static_cast<std::vector<PixelBody*>*>(ctx);
-        if (pb && std::find(list->begin(), list->end(), pb) == list->end()) list->push_back(pb);
+        auto*      q  = static_cast<Query*>(ctx);
+        PixelBody* pb = q->physics->get(Body { b2Shape_GetBody(shape) });
+        if (pb && std::find(q->touched.begin(), q->touched.end(), pb) == q->touched.end()) q->touched.push_back(pb);
         return true;
     };
     b2AABB box { to_b2(world_center - radius), to_b2(world_center + radius) };
-    b2World_OverlapAABB(world_id, b2Pos_zero, box, b2DefaultQueryFilter(), callback, &touched);
+    b2World_OverlapAABB(world_id, b2Pos_zero, box, b2DefaultQueryFilter(), callback, &q);
 
     int removed = 0;
-    for (PixelBody* pb : touched)
+    for (PixelBody* pb : q.touched)
         if (include_static || pb->desc.type != b2_staticBody)
             removed += pb->erase_circle(world_center, radius);
     return removed;
@@ -252,12 +311,5 @@ std::optional<RaycastHit> Physics::raycast(glm::vec2 origin, glm::vec2 direction
     b2RayResult r = b2World_CastRayClosest(world_id, to_pos(origin), to_b2(translation), filter);
     if (!r.hit) return std::nullopt;
 
-    auto* pb = static_cast<PixelBody*>(b2Body_GetUserData(b2Shape_GetBody(r.shapeId)));
-    return RaycastHit { pb, from_pos(r.point), to_glm(r.normal), r.fraction * max_distance };
-}
-
-void Physics::draw(SpriteRenderer& sprite_renderer) const
-{
-    for (const auto& pb : pixel_bodies)
-        sprite_renderer.draw(pb->sprite, pb->body.position(), pb->body.angle(), pb->desc.layer);
+    return RaycastHit { Body { b2Shape_GetBody(r.shapeId) }, from_pos(r.point), to_glm(r.normal), r.fraction * max_distance };
 }

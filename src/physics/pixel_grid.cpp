@@ -19,6 +19,12 @@ PixelGrid PixelGrid::load(const std::string& path)
     return grid;
 }
 
+void PixelGrid::clear_faint()
+{
+    for (glm::vec4& p : pixels)
+        if (p.a < SOLID_ALPHA) p = glm::vec4(0.f);
+}
+
 std::vector<PixelIsland> find_islands(const PixelGrid& grid)
 {
     std::vector<PixelIsland> islands;

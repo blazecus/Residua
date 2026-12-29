@@ -18,6 +18,8 @@ struct PixelGrid {
 
     static PixelGrid load(const std::string& path);
 
+    void clear_faint();
+
     bool in_bounds(glm::ivec2 p) const { return p.x >= 0 && p.y >= 0 && p.x < int(width) && p.y < int(height); }
     bool solid(glm::ivec2 p) const     { return in_bounds(p) && at(p).a >= SOLID_ALPHA; }
 

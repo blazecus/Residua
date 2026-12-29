@@ -17,6 +17,7 @@
 #include "vk_helpers/vk_descriptors.h"
 #include "vk_helpers/vk_pipelines.h"
 #include "sprite_renderer.h"
+#include "body_renderer.h"
 
 #include <vk_mem_alloc.h>
 #include <glm/vec4.hpp>
@@ -104,6 +105,8 @@ public:
     DescriptorAllocatorGrowable _globalDescriptorAllocator;
 
     SpriteRenderer sprites;
+    BodyRenderer   bodies;
+    const Physics* physics { nullptr };   // bodies to draw each frame
 
     // vk submit structures
     VkFence         _immFence;
